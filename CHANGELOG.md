@@ -7,6 +7,74 @@ Release (and appends the auto-generated commit list + Full Changelog
 link under it); a release with no section here fails the release build.
 See `docs/releasing.md` for the cut-a-release flow.
 
+## v0.4.0
+
+2026-12-24
+
+**TL;DR — five QA fixes: manga bubbles now translate as one block, text
+over animations finally translates, busy backgrounds stop burning the
+loop, Auto Colors goes readable or falls back to your colors, and the
+Placement setting stops pretending.**
+
+### Downloads
+
+| File | Size | What it is |
+| --- | --- | --- |
+| `Langception_0.4.0_x64-setup.exe` | ≈ 17 MB | Recommended — installs per-user, no admin prompt |
+| `Langception_0.4.0_x64-portable.zip` | ≈ 23 MB | Run from a folder, nothing installs |
+| `pp-ocrv6-small.zip` / `pp-ocrv6-medium.zip` / `pp-ocrv6-korean.zip` | 24.9 / 95.7 / 8.0 MB | OCR Model Packs — **you don't need to grab these by hand**; the app downloads the one a reading language needs, by itself (unchanged from v0.3.0) |
+
+### Features
+
+**Vertical-text manga bubbles read as one block.** Japanese manga runs
+tategaki: a bubble's lines are tall narrow columns side by side, and
+every column used to become its own Text Block — translated separately,
+context-free, shown as per-line pills. A bubble's columns now merge into
+one Text Block (furigana columns join, close side-by-side bubbles stay
+separate, evenly spaced menu rows and two-column pages are untouched),
+so a bubble translates once, with its full text in reading order, and
+shows as one pill.
+
+### Bug Fixes
+
+**Placement tells the truth now.** The setting only ever worked with
+Background Cover Source off: with the pill background on, the overlay
+always drew Over the original (documented precedence) while the select
+looked active. The select now greys out under exactly that condition,
+with the precedence stated in its tooltip, and your stored choice
+survives toggling. To place text Below or Beside, untick Background
+Cover Source.
+
+**Auto Colors never ships an unreadable pair.** The 4.5:1 contrast floor
+existed but measured the raw sampled pill color, while the pill renders
+semi-transparent over the scene — some scenes rendered as low as 3.7:1.
+The floor now covers what you actually read against at every opacity,
+and a sample that cannot clear it falls back to your manual colors
+instead of quietly nudging a channel. Busy scenes will use manual colors
+more often; manual is always readable.
+
+**Text over an animating background translates.** A Text Block had to
+hold its pixels stable for 250 ms before translating, but its
+fingerprint covers the whole box including the animated pixels around
+the glyphs — so new text over animation waited forever. Two consecutive
+OCR reads of identical text now fire the translation despite the pixel
+churn, exactly once, with the Debug Log naming the path.
+
+**Busy backgrounds stop pinning the loop.** Any animation flipped the
+frame checksum every pass, so every zone ran full OCR four times per
+second indefinitely. The loop now holds full cadence for a brief burst,
+then stretches under sustained animation down to one read per two
+seconds, and snaps back the moment the screen goes quiet. Unchanged text
+is still never re-translated.
+
+### Misc
+
+- Trade-off made explicit: genuinely new text appearing over an
+  already-running animation waits up to ~4 s to first translate
+  (detection plus one confirming read at the stretched cadence). Constant
+  text riding along with the animation lands inside the full-cadence
+  burst, and static screens are unchanged.
+
 ## v0.3.0
 
 2026-11-27

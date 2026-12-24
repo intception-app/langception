@@ -52,7 +52,14 @@
 //! unchanged are skipped without a new translation (even if their OCR text
 //! jitters), and a changed block must hold its new pixels stable for
 //! [`LoopConfig::stability`] before it is translated. Animations never hold
-//! still, so they debounce into silence instead of spamming re-translations.
+//! still, so they debounce into silence instead of spamming re-translations
+//! — unless the READ keeps confirming the same text ([`TEXT_STABLE_READS`]):
+//! text drawn over an animating background never settles its pixels (its
+//! box hashes the animated pixels around the glyphs too), and without that
+//! text-stability maturity it would never translate at all (qa
+//! 2026-12-24 #03). The run loop also stretches the pass interval while a
+//! zone's frame keeps changing, so a busy animation cannot pin the loop at
+//! full cadence (qa 2026-12-24 #04).
 //!
 //! Every pass also measures itself (ticket 47): capture, the read stage,
 //! the translation work, and the pass total ride the same event stream as a
@@ -292,7 +299,10 @@ pub struct LoopConfig {
     pub cadence: Duration,
     /// How long a changed Text Block must hold its pixels stable before
     /// OCR+translate fire (ticket 05; debounces animations, whose pixels
-    /// never stop changing). 0 fires on the detecting pass itself.
+    /// never stop changing). 0 fires on the detecting pass itself. Text
+    /// over an animation never settles, so a read confirmed identical
+    /// across [`TEXT_STABLE_READS`] passes fires regardless (qa
+    /// 2026-12-24 #03).
     pub stability: Duration,
     /// Genderless Mode (ticket 08): scrub gendered Thai politeness
     /// particles and first-person pronouns from ENGINE output before it
@@ -333,6 +343,25 @@ const BLOCK_GRID_PX: i32 = 4;
 /// How many consecutive OCR passes must miss a block before it counts as
 /// removed from the screen (Windows OCR flakiness guard; see `misses`).
 const REMOVAL_MISSES: u32 = 2;
+
+/// The text-stability maturity (qa 2026-12-24 #03): how many consecutive
+/// read passes must read the SAME text for a block whose pixels never
+/// settle — text drawn over an animating background, whose box hashes the
+/// animated pixels around the glyphs — to fire anyway. 2 = the read
+/// confirmed once, the same detect-then-confirm latency the pixel window
+/// has at the defaults.
+const TEXT_STABLE_READS: u32 = 2;
+
+/// The busy-screen backoff (qa 2026-12-24 #04): how many consecutive
+/// reading ticks (frames that kept changing) run at full cadence before
+/// the pass interval starts stretching. A brief burst — the common change
+/// — must keep today's latency.
+const READ_BURST_TICKS: u32 = 4;
+
+/// The busy-screen backoff's cap: a sustained animation settles at this
+/// many multiples of the cadence between passes (8 × 250 ms = 2 s at the
+/// defaults), an 8× cut in read-stage rate.
+const MAX_CADENCE_STRETCH: u32 = 8;
 
 fn block_key(block: &TextBlock) -> (i32, i32) {
     (block.x / BLOCK_GRID_PX, block.y / BLOCK_GRID_PX)
@@ -422,10 +451,16 @@ struct PendingChange {
     hash: u64,
     /// Clock ms when this hash was first seen. The window restarts whenever
     /// the pixels change to a different hash — animation jitter resets it
-    /// every tick and never fires.
+    /// every tick and never fires (the text-stability maturity,
+    /// [`TEXT_STABLE_READS`], is the way out for held text over animation).
     since_ms: u64,
     rect: TextBlock,
     text: String,
+    /// Consecutive PRIOR read passes that read the same text as this
+    /// pending (qa 2026-12-24 #03): the counter behind the text-stability
+    /// maturity — over an animating background the pixel window can never
+    /// mature, but a text the read keeps confirming is real held text.
+    stable_reads: u32,
     /// The translation that fires with this change when the read came from
     /// a fused call (ticket 12): the vision model answered it together with
     /// the block, so firing displays it directly. `None` = classic OCR
@@ -634,11 +669,15 @@ impl Orchestrator {
     /// OCR, per-block stability, translate, emit. Zones are processed in
     /// order, each with its own tracking state. Never panics; every failure
     /// becomes an [`LoopEvent::Error`] — the app must never fail silently.
-    pub async fn tick(&mut self) {
+    /// Returns whether any zone's pass ran its read stage — its frame
+    /// differed from the last OCR'd one. The run loop's busy-screen backoff
+    /// keys on this (qa 2026-12-24 #04): a tick where every zone took the
+    /// fast path is the idle signal that resets the stretch.
+    pub async fn tick(&mut self) -> bool {
         let zones = self.zones_rx.borrow().clone();
         if zones.is_empty() {
             self.zones.clear(); // no zones → no state worth keeping
-            return;
+            return false;
         }
         let exclusions = self.excluded_rx.borrow().clone();
         if exclusions != self.exclusions_seen {
@@ -647,6 +686,7 @@ impl Orchestrator {
                 state.last_frame = None;
             }
         }
+        let mut read_ran = false;
         for zone in &zones {
             let state = self
                 .zones
@@ -659,12 +699,14 @@ impl Orchestrator {
             } else {
                 ZoneState::fresh(zone.region)
             };
-            let state = self.process_zone(zone, state, &exclusions).await;
+            let (state, zone_read) = self.process_zone(zone, state, &exclusions).await;
             self.zones.insert(zone.id.clone(), state);
+            read_ran |= zone_read;
         }
         // Drop tracking state of zones that no longer exist, so a redrawn
         // zone (same id pattern, new id) starts fresh.
         self.zones.retain(|id, _| zones.iter().any(|z| &z.id == id));
+        read_ran
     }
 
     /// One OCR+translate pass over `region` — the One-shot Capture: events
@@ -1014,12 +1056,17 @@ impl Orchestrator {
     /// be the slow stage; a failed capture emits the error plus the timing
     /// it managed (capture duration up to the failure — a hanging capture
     /// is exactly when that number matters).
+    /// Returns the zone's updated state plus whether this pass ran its read
+    /// stage — the frame checksum differed from the last OCR'd frame, the
+    /// signal the run loop's busy-screen backoff keys on (qa
+    /// 2026-12-24 #04). A failed read still ran (the frame changed); only
+    /// the fast path and a failed capture count as not reading.
     async fn process_zone(
         &self,
         zone: &Zone,
         mut state: ZoneState,
         exclusions: &[ExcludedBlock],
-    ) -> ZoneState {
+    ) -> (ZoneState, bool) {
         let origin = EventOrigin::Zone {
             id: zone.id.clone(),
             name: zone.name.clone(),
@@ -1033,7 +1080,7 @@ impl Orchestrator {
                 timings.capture_ms = self.clock.now_ms().saturating_sub(started);
                 self.emit(Stage::Capture, format!("{label}: {e}"));
                 self.emit_timing(origin, timings, started, self.fused.is_none());
-                return state;
+                return (state, false);
             }
         };
         timings.capture_ms = self.clock.now_ms().saturating_sub(started);
@@ -1055,7 +1102,7 @@ impl Orchestrator {
             .await;
             self.advance_removals(&mut state, &origin);
             self.emit_timing(origin, timings, started, self.fused.is_none());
-            return state;
+            return (state, false);
         }
 
         // Translation Context (ticket 44): the live window, read once per
@@ -1090,7 +1137,7 @@ impl Orchestrator {
                         // last_frame stays behind: the next pass retries
                         // even if the screen has not changed since.
                         self.emit_timing(origin, timings, started, false);
-                        return state;
+                        return (state, true);
                     }
                 }
             }
@@ -1108,7 +1155,7 @@ impl Orchestrator {
                         // last_frame stays behind: the next pass retries OCR
                         // even if the screen has not changed since.
                         self.emit_timing(origin, timings, started, true);
-                        return state;
+                        return (state, true);
                     }
                 };
                 // Ticket 23: merge consecutive OCR lines into one Text
@@ -1212,14 +1259,27 @@ impl Orchestrator {
             } else {
                 // New or changed pixels: (re)start the stability window. A
                 // zero-length window fires on the detecting pass itself.
+                // Pixels alone may never settle that window, though: a
+                // block over an animating background re-arms here every
+                // pass, its box hashing the animated pixels around the
+                // glyphs (qa 2026-12-24 #03). When the read keeps saying
+                // the same text instead, the text is real held text —
+                // TEXT_STABLE_READS consecutive confirming reads fire it
+                // despite the pixel churn, and the shared fire path's dedup
+                // keeps every later confirmation silent.
+                let stable_reads = match entry.pending.as_ref() {
+                    Some(pending) if pending.text == text => pending.stable_reads + 1,
+                    _ => 0,
+                };
                 entry.pending = Some(PendingChange {
                     hash,
                     since_ms: now,
                     rect: block.clone(),
                     text: text.clone(),
                     translation: fused_translation.clone(),
+                    stable_reads,
                 });
-                if stable_ms == 0 {
+                if stable_ms == 0 || stable_reads + 1 >= TEXT_STABLE_READS {
                     entry.pending = None;
                     if let Some(pair) = self
                         .fire_read(
@@ -1281,7 +1341,7 @@ impl Orchestrator {
 
         state.last_frame = Some(frame);
         self.emit_timing(origin, timings, started, self.fused.is_none());
-        state
+        (state, true)
     }
 
     /// Fires every pending change whose stability window has elapsed, on a
@@ -1664,13 +1724,37 @@ impl Orchestrator {
     /// (without losing tracking state) while the user paused it or while
     /// the shell suspended it for the Capture Zone picker (ticket 46). The
     /// caller stops it by aborting the task.
+    ///
+    /// The pace backs off while a zone's frame keeps changing (an animating
+    /// background defeats the lossless frame checksum, so the read stage
+    /// would otherwise run every tick — qa 2026-12-24 #04): full cadence
+    /// for the first [`READ_BURST_TICKS`] consecutive reading ticks (a
+    /// brief burst — a menu opening — must keep today's latency), then the
+    /// interval doubles per further reading tick up to
+    /// [`MAX_CADENCE_STRETCH`]× the cadence. Any tick whose zones all took
+    /// the fast path resets it, so a mostly-idle screen never stretches.
+    /// Dedup is untouched — unchanged text is still never re-translated;
+    /// the interval only gates how often the loop looks.
     pub async fn run(mut self) {
+        let mut reading_ticks: u32 = 0;
         loop {
             if self.held() && self.wait_while_held().await.is_err() {
                 return; // a sender dropped: the shell is gone
             }
-            self.tick().await;
-            self.clock.sleep(self.config.cadence).await;
+            let sleep = if self.tick().await {
+                reading_ticks = reading_ticks.saturating_add(1);
+                let stretch = if reading_ticks > READ_BURST_TICKS {
+                    1u32 << (reading_ticks - READ_BURST_TICKS)
+                        .min(MAX_CADENCE_STRETCH.trailing_zeros())
+                } else {
+                    1
+                };
+                self.config.cadence * stretch
+            } else {
+                reading_ticks = 0;
+                self.config.cadence
+            };
+            self.clock.sleep(sleep).await;
         }
     }
 

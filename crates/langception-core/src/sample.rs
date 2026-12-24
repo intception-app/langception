@@ -16,12 +16,16 @@
 //!    behind the text — catches the inversion: when the distinct color is
 //!    near the ring (it plausibly IS the scene) while the mode is far from
 //!    it, the two roles swap. Ambiguous cases keep the default reading.
-//! 3. **Contrast floor.** The pill takes the ring's color; if the text
-//!    then fails a WCAG 4.5:1 contrast check against it, the text is mixed
-//!    toward black or white — whichever extreme buys more contrast — just
-//!    far enough to pass. A sample that never clears the floor (or never
-//!    finds two distinct interior colors at all) yields `None` and the
-//!    overlay falls back to the manual Text Style.
+//! 3. **Contrast floor.** The pill takes the ring's color, but the color
+//!    the user reads against is not the sampled pill: the overlay
+//!    composites it at the configured pill opacity over the block's own
+//!    pixels, so the rendered color slides between the sampled pill and
+//!    the block's backdrop as the opacity moves. Contrast is worst at one
+//!    of those two endpoints, so BOTH must clear a WCAG 4.5:1 floor. A
+//!    sample that fails (or never finds two distinct interior colors at
+//!    all) yields `None` and the overlay falls back to the manual Text
+//!    Style — a low-contrast sample is never shipped, and no channel is
+//!    nudged to hide it.
 //!
 //! Runs once per *changed* block (the change-detection gate), on OCR-line-
 //! sized rects, so the histogram loops cost well under a millisecond in
@@ -40,11 +44,15 @@ pub struct Rgb {
 }
 
 impl Rgb {
+    // Test-only since the contrast nudge (their last lib-side user) went
+    // away with the endpoint floor check (qa 2026-12-24 #02).
+    #[cfg(test)]
     const WHITE: Rgb = Rgb {
         r: 255,
         g: 255,
         b: 255,
     };
+    #[cfg(test)]
     const BLACK: Rgb = Rgb { r: 0, g: 0, b: 0 };
 
     fn dist_sq(self, other: Rgb) -> i64 {
@@ -54,15 +62,6 @@ impl Rgb {
             i32::from(self.b) - i32::from(other.b),
         );
         i64::from(dr * dr + dg * dg + db * db)
-    }
-
-    fn lerp(self, to: Rgb, t: f64) -> Rgb {
-        let mix = |a: u8, b: u8| (f64::from(a) + (f64::from(b) - f64::from(a)) * t).round() as u8;
-        Rgb {
-            r: mix(self.r, to.r),
-            g: mix(self.g, to.g),
-            b: mix(self.b, to.b),
-        }
     }
 }
 
@@ -106,7 +105,13 @@ const QUANT_SHIFT: u32 = 4;
 /// counts as a distinct cluster (candidate text, not antialiasing noise).
 const CLUSTER_DIST_SQ: i64 = 80 * 80;
 
-/// The sampled text must reach this WCAG contrast ratio against the pill.
+/// The sampled text must reach this WCAG 2.x contrast ratio against the
+/// pill AND against the block's own backdrop — the two endpoints the
+/// rendered pill can slide between (see the module docs). 4.5:1 is the
+/// WCAG 1.4.3 NORMAL-text ratio, not the 3:1 large-text one: the overlay's
+/// shrink-to-fit (overlay.js fitText) can take a translation down to 8px,
+/// well below the large-text size threshold, so only the stricter ratio
+/// guarantees a readable pair at every size the overlay produces.
 const CONTRAST_FLOOR: f64 = 4.5;
 
 /// A distinct cluster must hold at least this share of the block's pixels
@@ -249,7 +254,7 @@ pub fn sample_block_style(image: &CapturedImage, rect: Region) -> Option<BlockSt
     } else {
         None
     };
-    let (mut text, pill) = match scene {
+    let (text, pill) = match scene {
         Some(ring) => {
             let (text, pill) = if distinct.dist_sq(ring) <= CLUSTER_DIST_SQ
                 && mode_color.dist_sq(ring) > CLUSTER_DIST_SQ
@@ -263,9 +268,19 @@ pub fn sample_block_style(image: &CapturedImage, rect: Region) -> Option<BlockSt
         None => (distinct, mode_color),
     };
 
-    // 3. Contrast floor: the pill can be far lighter/darker than the
-    //    block's own backdrop (the pill is the scene, not the box).
-    text = enforce_contrast(text, pill);
+    // 3. Contrast floor: the overlay composites the pill at the configured
+    //    opacity over the block's own pixels (pill-style.js), so what the
+    //    text is read against slides between `pill` (opacity 1.0) and the
+    //    block's backdrop `mode_color` (opacity 0.0) as the slider moves.
+    //    Contrast is worst at one of those two endpoints, so both must
+    //    clear the floor — checking the raw pill alone let a pair "pass"
+    //    here and still render at 3.7:1 after compositing (qa 2026-12-24
+    //    #02). A failing sample yields None: the overlay keeps the manual
+    //    Text Style, the documented fallback (CONTEXT.md), instead of a
+    //    pair nudged below readable.
+    if contrast(text, pill) < CONTRAST_FLOOR || contrast(text, mode_color) < CONTRAST_FLOOR {
+        return None;
+    }
     Some(BlockStyle { text, pill })
 }
 
@@ -289,32 +304,6 @@ fn contrast(a: Rgb, b: Rgb) -> f64 {
         std::cmp::Ordering::Greater => (luminance(b), luminance(a)),
     };
     (hi + 0.05) / (lo + 0.05)
-}
-
-/// Nudges `text` toward black or white — whichever extreme buys more
-/// contrast against `pill` — until the pair clears [`CONTRAST_FLOOR`].
-/// The direction is chosen by endpoint contrast, then the smallest mix that
-/// passes wins, keeping the sampled color as close to the scene as the
-/// floor allows.
-fn enforce_contrast(text: Rgb, pill: Rgb) -> Rgb {
-    if contrast(text, pill) >= CONTRAST_FLOOR {
-        return text;
-    }
-    let to_black = contrast(Rgb::BLACK, pill);
-    let to_white = contrast(Rgb::WHITE, pill);
-    let end = if to_black >= to_white {
-        Rgb::BLACK
-    } else {
-        Rgb::WHITE
-    };
-    const STEPS: f64 = 20.0;
-    for step in 1..=20 {
-        let mixed = text.lerp(end, f64::from(step) / STEPS);
-        if contrast(mixed, pill) >= CONTRAST_FLOOR {
-            return mixed;
-        }
-    }
-    end // unreachable for real pills, but never return a failing color
 }
 
 #[cfg(test)]
@@ -435,9 +424,13 @@ mod tests {
     }
 
     #[test]
-    fn dense_text_majority_still_reads_as_text() {
+    fn dense_majority_text_falls_back_to_manual() {
         // The box is mostly text (white bars covering ~3/4) over a dark
-        // backdrop that matches the scene — the ring must swap the guess.
+        // backdrop that matches the scene — the ring swap does read the
+        // white majority as the text, but the pill then renders over the
+        // block's own pixels, whose dominant color IS that text: the
+        // opacity-0 endpoint can never clear the floor. None keeps the
+        // manual colors instead of shipping white-on-white.
         let scene = Rgb {
             r: 20,
             g: 20,
@@ -448,12 +441,7 @@ mod tests {
         for row in [0, 6, 12, 18, 24] {
             paint_rect(&mut image, 44, 40 + row, 92, 5, Rgb::WHITE);
         }
-        let style = sample_block_style(&image, rect(40, 40, 100, 30)).unwrap();
-        assert!(
-            close_enough(style.text, Rgb::WHITE),
-            "sampled text {:?} should be the (majority) white text",
-            style.text
-        );
+        assert_eq!(sample_block_style(&image, rect(40, 40, 100, 30)), None);
     }
 
     #[test]
@@ -505,10 +493,12 @@ mod tests {
     }
 
     #[test]
-    fn low_contrast_text_is_darkened_to_the_floor() {
-        // White text inside a dark box, sitting on a light-gray scene:
-        // the pill comes out light gray, so the sampled white would fail
-        // against it and must be pushed toward black until readable.
+    fn light_pill_over_a_dark_box_falls_back_to_manual() {
+        // White text inside a dark box on a light-gray scene: the pill
+        // comes out light gray, a color the white text can never clear the
+        // floor against at any opacity — and the block's own backdrop (the
+        // dark box) fails the other endpoint for any darkened variant. No
+        // sampled pair is shippable here: None keeps the manual colors.
         let scene = Rgb {
             r: 150,
             g: 150,
@@ -521,25 +511,18 @@ mod tests {
             b: 30,
         });
         paint_rect(&mut image, 44, 44, 92, 4, Rgb::WHITE);
-        let style = sample_block_style(&image, rect(40, 40, 100, 30)).unwrap();
-        assert!(
-            contrast(style.text, style.pill) >= CONTRAST_FLOOR,
-            "adjusted text {:?} vs pill {:?} must clear the floor",
-            style.text,
-            style.pill
-        );
-        assert!(
-            luminance(style.text) < luminance(Rgb::WHITE),
-            "the adjustment should have darkened the white text"
-        );
+        assert_eq!(sample_block_style(&image, rect(40, 40, 100, 30)), None);
     }
 
     #[test]
-    fn dark_text_in_a_dark_scene_comes_out_readable() {
+    fn light_box_in_a_dark_scene_falls_back_to_manual() {
         // Dark text bars on a light box, surrounded by a dark scene: the
-        // dark ring color means the sampled dark text can never clear the
-        // floor — the output must be readable against the dark pill
-        // regardless of which interior role each color lands in.
+        // swap reads the light box color as the text and the dark scene as
+        // the pill — but the pill then renders over the block's OWN light
+        // pixels (the opacity-0 endpoint is the box color, the text's
+        // opposite), so the pair can never hold the floor at every
+        // opacity. None keeps the manual colors, which stay readable over
+        // a dark pill.
         let scene = Rgb {
             r: 30,
             g: 30,
@@ -556,21 +539,7 @@ mod tests {
             g: 25,
             b: 25,
         });
-        let style = sample_block_style(&image, rect(40, 40, 100, 30)).unwrap();
-        assert!(
-            contrast(style.text, style.pill) >= CONTRAST_FLOOR,
-            "adjusted text {:?} vs pill {:?} must clear the floor",
-            style.text,
-            style.pill
-        );
-        assert!(
-            luminance(style.text) > luminance(Rgb {
-                r: 25,
-                g: 25,
-                b: 25
-            }),
-            "readable output against a dark pill must be lighter than the dark text",
-        );
+        assert_eq!(sample_block_style(&image, rect(40, 40, 100, 30)), None);
     }
 
     #[test]
@@ -597,6 +566,33 @@ mod tests {
             }),
             "#0aa007"
         );
+    }
+
+    #[test]
+    fn midtone_scene_over_a_dark_box_falls_back_to_manual() {
+        // The user report (qa 2026-12-24 #02): "sometimes picked color is
+        // too low contrast". Dark box with white text on a mid-gray scene:
+        // the sampled pair clears the floor against the RAW pill only
+        // after the text nudge, but the overlay composites the pill at the
+        // configured opacity (default 0.8) over the block's own dark
+        // pixels, and the washed result drops back under the floor. A pair
+        // that cannot hold the floor at every opacity is not shipped —
+        // None keeps the manual Text Style (CONTEXT.md's fallback).
+        let scene = Rgb {
+            r: 127,
+            g: 127,
+            b: 127,
+        };
+        let mut image = solid(scene);
+        paint_rect(&mut image, 40, 40, 100, 30, Rgb {
+            r: 30,
+            g: 30,
+            b: 30,
+        });
+        paint_rect(&mut image, 44, 44, 92, 4, Rgb::WHITE);
+        paint_rect(&mut image, 44, 52, 92, 4, Rgb::WHITE);
+        paint_rect(&mut image, 44, 60, 92, 4, Rgb::WHITE);
+        assert_eq!(sample_block_style(&image, rect(40, 40, 100, 30)), None);
     }
 
     #[test]

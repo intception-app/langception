@@ -1994,9 +1994,17 @@ function loadStyleInputs(style) {
 // Text Alignment (ticket 36) only means anything inside a Cover Source
 // pill, so the selector is shown only while Cover Source is checked. The
 // stored value stays put either way — unticking Cover Source never loses
-// the chosen alignment.
+// the chosen alignment. Placement (ticket 25) sits under the same
+// CONTEXT.md precedence: with Cover Source stretching a pill over the
+// block, the overlay force-draws Over no matter what the preset says, so
+// the selector greys out like the color picker under Auto Colors — the
+// stored value again stays put. The disabled condition mirrors the
+// overlay's force-over branch exactly (overlay.js placeBlock:
+// coverSource && background — without a pill there is no stretch, so a
+// bare-text block still follows the preset).
 function updateAlignmentRowVisibility() {
   styleAlignmentRow.classList.toggle("hidden", !styleCoverSource.checked);
+  stylePlacement.disabled = styleCoverSource.checked && styleBackground.checked;
 }
 
 function collectStyle() {
@@ -2120,8 +2128,11 @@ for (const button of previewSwitch.querySelectorAll("button")) {
 // The alignment selector lives in the Cover Source context: it appears
 // only while Cover Source is checked (the preview restyles via the
 // shared listeners above, since the row's visibility does not change the
-// collected style).
+// collected style). Placement's availability rides both toggles — the
+// force-over condition needs the pill AND the stretch — so Background
+// gets the same live follow.
 styleCoverSource.addEventListener("change", updateAlignmentRowVisibility);
+styleBackground.addEventListener("change", updateAlignmentRowVisibility);
 
 // Font selector (ticket 15): the dropdown lists the fonts actually installed
 // on this PC (DirectWrite), while the field stays typeable so a hand-edited

@@ -324,10 +324,13 @@ impl TranslateEngine for FakeTranslate {
 
 /// `sleep()` waits for the test to release the gate — each release is one
 /// loop tick. `Notify` stores one permit, so a release sent before the loop
-/// reaches its sleep still satisfies exactly that sleep.
+/// reaches its sleep still satisfies exactly that sleep. Every requested
+/// duration is recorded, in loop order: the pacing test's probe on how
+/// `run()` spaced its ticks.
 struct FakeClock {
     gate: Notify,
     now: Mutex<u64>,
+    sleeps: Mutex<Vec<Duration>>,
 }
 
 impl FakeClock {
@@ -335,6 +338,7 @@ impl FakeClock {
         Self {
             gate: Notify::new(),
             now: Mutex::new(0),
+            sleeps: Mutex::new(Vec::new()),
         }
     }
 
@@ -345,11 +349,16 @@ impl FakeClock {
     fn release_tick(&self) {
         self.gate.notify_one();
     }
+
+    fn sleeps(&self) -> Vec<Duration> {
+        self.sleeps.lock().unwrap().clone()
+    }
 }
 
 #[async_trait]
 impl Clock for FakeClock {
-    async fn sleep(&self, _duration: Duration) {
+    async fn sleep(&self, duration: Duration) {
+        self.sleeps.lock().unwrap().push(duration);
         self.gate.notified().await;
     }
 
@@ -822,24 +831,77 @@ async fn ocr_text_jitter_on_unchanged_pixels_is_ignored() {
 }
 
 #[tokio::test]
-async fn animation_jitter_never_triggers() {
+async fn text_over_an_animating_background_translates_once_and_traces_its_paths() {
     let (mut h, mut orch) = harness_with_stability(400).await;
     let blocks = vec![block(0, 0, "Hello")];
 
-    // Every pass the block's pixels change (anim) but its text does not:
-    // the change never holds stable, so OCR+translate never fire for it.
+    // qa-2026-12-24 #03: text drawn over an animating background. The
+    // block's dHash covers the box's animated pixels too, so it never
+    // repeats, the pixel stability window restarts every pass and never
+    // matures — but the READ holds identical. Two consecutive confirming
+    // reads must fire it once; every later confirmation is a dedup no-op.
     for pass in 1..=4u8 {
         h.clock.set_now_ms(pass as u64 * 500);
-        let frame = frame_animated(&blocks, pass, pass);
+        let frame = frame_animated(&blocks, pass, pass * 3 + 1);
         feed(&h, 1, &frame, Some(blocks.clone())).await;
         orch.tick().await;
     }
-    assert!(
-        h.translate.calls().is_empty(),
-        "animation jitter must never fire, calls were: {:?}",
+    assert_eq!(
+        h.translate.calls(),
+        ["Hello"],
+        "text holding identical across reads must translate despite pixel churn: {:?}",
         h.translate.calls()
     );
-    assert_no_event(&mut h.events, "animation jitter must not emit events").await;
+    let _ = next_event(&mut h.events).await; // the one Translated
+
+    // The trace says which path fired: the firing pass reads
+    // translated-engine; a later confirmed read (pixels still animating,
+    // text still "Hello") must trace suppressed, not fire again.
+    let mut saw_translated = false;
+    let mut saw_suppressed = false;
+    // Four passes, four Timing rows; next_event above already drained
+    // pass 1's (it precedes the Translated it skips to).
+    for _ in 0..3 {
+        let (_, reads) = next_reads(&mut h.events).await;
+        for read in &reads {
+            match &read.disposition {
+                ReadDisposition::TranslatedEngine => saw_translated = true,
+                ReadDisposition::Suppressed => saw_suppressed = true,
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_translated, "the firing pass must trace translated-engine");
+    assert!(
+        saw_suppressed,
+        "a later confirmed read must trace suppressed, not re-fire"
+    );
+}
+
+#[tokio::test]
+async fn animation_jitter_with_identical_text_fires_once_then_never_spams() {
+    let (mut h, mut orch) = harness_with_stability(400).await;
+    let blocks = vec![block(0, 0, "Hello")];
+
+    // Every pass the block's pixels change (anim) but its text does not.
+    // The pixel window restarts every pass and would never mature — the
+    // qa-2026-12-24 #03 miss. The text-stability maturity fires exactly
+    // once, and the ticket-22 dedup keeps every later confirmation to a
+    // suppressed no-op: one engine call, not none, not spam.
+    for pass in 1..=6u8 {
+        h.clock.set_now_ms(pass as u64 * 500);
+        let frame = frame_animated(&blocks, pass, pass * 3 + 1);
+        feed(&h, 1, &frame, Some(blocks.clone())).await;
+        orch.tick().await;
+    }
+    assert_eq!(
+        h.translate.calls(),
+        ["Hello"],
+        "one engine call for the held text, not none, not spam: {:?}",
+        h.translate.calls()
+    );
+    let _ = next_event(&mut h.events).await; // the one Translated
+    assert_no_event(&mut h.events, "animation jitter must not spam events").await;
 }
 
 #[tokio::test]
@@ -1988,6 +2050,67 @@ async fn run_loop_paces_ticks_with_the_clock_and_keeps_dedup_across_ticks() {
     );
 
     task.abort();
+}
+
+#[tokio::test]
+async fn a_continuously_changing_screen_stretches_the_pass_interval_and_a_static_one_resets_it() {
+    let (h, orch) = harness().await;
+    let blocks = vec![block(0, 0, "Hello")];
+
+    // qa-2026-12-24 #04: an animating background defeats the lossless
+    // frame checksum, so every tick runs the read stage at full cadence.
+    // The loop must hold full cadence for a brief burst, stretch while the
+    // change keeps firing, and drop back the moment a tick skips its read
+    // (the fast path). Dedup is untouched: "Hello" still translates
+    // exactly once across the whole run.
+    for corner in 1..=8u8 {
+        let frame = frame_animated(&blocks, corner, corner * 3 + 1);
+        feed(&h, 1, &frame, Some(blocks.clone())).await;
+    }
+    // The 9th frame repeats the 8th pixel-for-pixel: tick 9 takes the fast
+    // path (no OCR result queued for it) and resets the burst.
+    feed(&h, 1, &frame_animated(&blocks, 8, 8 * 3 + 1), None).await;
+
+    let task = tokio::spawn(orch.run());
+    // Eight releases let ticks 1–8 complete; each sleep's duration was
+    // recorded when the tick before it ended.
+    for n in 1..=8u32 {
+        wait_until(
+            || h.clock.sleeps().len() >= n as usize,
+            "the loop should reach its next sleep",
+        )
+        .await;
+        h.clock.release_tick();
+    }
+    wait_until(
+        || h.clock.sleeps().len() >= 9,
+        "tick 9 (the static frame) should record its reset sleep",
+    )
+    .await;
+    task.abort();
+
+    let cadence = Duration::from_millis(500);
+    assert_eq!(
+        h.clock.sleeps(),
+        vec![
+            cadence,     // burst ticks 1–4: full cadence, today's latency
+            cadence,
+            cadence,
+            cadence,
+            cadence * 2, // the stretch doubles per further reading tick...
+            cadence * 4,
+            cadence * 8, // ...up to the cap
+            cadence * 8,
+            cadence,     // the static tick resets the burst to full cadence
+        ],
+        "sustained change stretches the interval; a fast-path tick resets it: {:?}",
+        h.clock.sleeps()
+    );
+    assert_eq!(
+        h.translate.calls(),
+        ["Hello"],
+        "backoff must not change dedup: unchanged text never re-translates"
+    );
 }
 
 // ---- Excluded Blocks (ticket 04) ----

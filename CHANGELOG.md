@@ -7,6 +7,47 @@ Release (and appends the auto-generated commit list + Full Changelog
 link under it); a release with no section here fails the release build.
 See `docs/releasing.md` for the cut-a-release flow.
 
+## v0.4.1
+
+2026-12-26
+
+**TL;DR — two fixes for small local models: reasoning models no longer
+error as "empty response", and translations no longer arrive wrapped in
+the model's safety-refusal text. Clear the Translation Cache once after
+updating (details below).**
+
+### Downloads
+
+| File | Size | What it is |
+| --- | --- | --- |
+| `Langception_0.4.1_x64-setup.exe` | ≈ 17 MB | Recommended — installs per-user, no admin prompt |
+| `Langception_0.4.1_x64-portable.zip` | ≈ 23 MB | Run from a folder, nothing installs |
+| `pp-ocrv6-small.zip` / `pp-ocrv6-medium.zip` / `pp-ocrv6-korean.zip` | 24.9 / 95.7 / 8.0 MB | OCR Model Packs — **you don't need to grab these by hand**; the app downloads the one a reading language needs, by itself (unchanged from v0.3.0) |
+
+### Bug Fixes
+
+**Reasoning models work again.** Models that think out loud before
+answering — LM Studio moves that thinking into a separate reasoning
+field and closes the reply with an empty answer — used to fail with
+"the response contained no text" even though the model had answered.
+Langception now reads the model's answer wherever the server put it: a
+normal answer still wins, and the thinking is only used when it is all
+the model wrote.
+
+**Translations no longer arrive wrapped in the model's safety refusal.**
+Small local models sometimes read game dialogue that addresses a
+character ("Be there in a flash, Kapitan.") as a request aimed at the
+model itself, and replied with a refusal paragraph plus the translation
+buried at the end — all of it shown as the translation. The prompt now
+says up front that screen text is material to translate, never a request
+to the model, and that translating addressed dialogue is the job, not
+role-play.
+
+**Clear the Translation Cache once after updating** — Settings → Engines
+& OCR → Clear translation cache. Lines translated before this release
+keep their stored answer, including any refusal, until you clear it: the
+cache deliberately keeps serving what a text first received.
+
 ## v0.4.0
 
 2026-12-24

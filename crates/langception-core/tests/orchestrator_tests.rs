@@ -3191,7 +3191,7 @@ async fn pipeline_tick_sends_the_guided_prompt_to_the_http_engine() {
     let system = body["messages"][0]["content"].as_str().unwrap();
     assert!(system.contains("- Vertin → เวอร์ติน"), "was: {system}");
     assert!(system.contains("Genderless Mode"), "was: {system}");
-    assert!(system.contains("(translation-prompt v3)"), "was: {system}");
+    assert!(system.contains("(translation-prompt v4)"), "was: {system}");
     assert_eq!(body["messages"][1]["content"], "Vertin picks up the case");
 
     // And the loop completed with the engine's answer from the golden body.
@@ -3283,7 +3283,7 @@ async fn pipeline_tick_sends_a_custom_prompt_to_the_http_engine() {
     assert!(system.contains("- Vertin → เวอร์ติน"), "was: {system}");
     assert!(system.contains("Genderless Mode"), "was: {system}");
     assert!(
-        system.contains("(translation-prompt v3 custom)"),
+        system.contains("(translation-prompt v4 custom)"),
         "was: {system}"
     );
     assert_eq!(body["messages"][1]["content"], "Vertin picks up the case");
@@ -3393,7 +3393,7 @@ async fn pipeline_tick_sends_a_preset_prompt_to_the_http_engine() {
     assert!(system.contains("Genderless Mode"), "was: {system}");
     // ...and the tag names the preset that produced it.
     assert!(
-        system.ends_with("(translation-prompt v3 preset:game)"),
+        system.ends_with("(translation-prompt v4 preset:game)"),
         "was: {system}"
     );
 

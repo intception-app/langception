@@ -1,0 +1,29 @@
+{
+  "id": "chatcmpl-1ufesmoh43zi8vlakvkpxr",
+  "object": "chat.completion",
+  "created": 1798274904,
+  "model": "chindamt-4b",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "",
+        "reasoning_content": "ดูเหมือนว่าสิ่งนี้ถูกสร้างขึ้นมาเมื่อวานเลย",
+        "tool_calls": []
+      },
+      "logprobs": null,
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 181,
+    "completion_tokens": 11,
+    "total_tokens": 192,
+    "completion_tokens_details": {
+      "reasoning_tokens": 10
+    }
+  },
+  "stats": {},
+  "system_fingerprint": "chindamt-4b"
+}

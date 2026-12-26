@@ -96,32 +96,60 @@ pub fn request_body(
 /// Golden shape (recorded fixture; LM Studio serves the same shape):
 /// `{"choices":[{"message":{"role":"assistant","content":"สวัสดีชาวโลก"},...}]}`
 /// — the engine sends no `n`, so `choices[0]` is the answer.
+///
+/// Reasoning models split their output: the thinking lands in
+/// `message.reasoning_content` (OpenRouter names it `message.reasoning`)
+/// and a model that spends its whole turn thinking closes with `content`
+/// empty (`finish_reason: "stop"`) — the recorded shape is
+/// `fixtures/openai/success_reasoning_only.json`. Non-empty `content`
+/// always wins; only when it is absent, null, non-text, or whitespace-only
+/// does the reasoning field stand in as the model's answer.
 pub fn parse_chat_completion(body: &str) -> Result<String, TranslateError> {
     let value: serde_json::Value = serde_json::from_str(body)
         .map_err(|e| TranslateError::new(format!("LLM response is not valid JSON: {e}")))?;
 
-    let content = value
+    let message = value
         .get("choices")
         .and_then(|v| v.as_array())
         .and_then(|choices| choices.first())
         .and_then(|choice| choice.get("message"))
-        .and_then(|message| message.get("content"))
         .ok_or_else(|| {
             TranslateError::new("LLM response has unexpected shape: no choices[0].message.content")
         })?;
 
-    let text = content.as_str().ok_or_else(|| {
-        TranslateError::new(
-            "LLM response message content is not text (the model may refuse to answer or the server may be streaming)",
-        )
+    if let Some(text) = message
+        .get("content")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        return Ok(text.to_string());
+    }
+
+    let reasoning = ["reasoning_content", "reasoning"].iter().find_map(|key| {
+        message
+            .get(*key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+    });
+    if let Some(text) = reasoning {
+        return Ok(text.to_string());
+    }
+
+    // Nothing usable in either field: the original dead-ends keep their
+    // wording (missing content key, null/non-text content, empty content).
+    let content = message.get("content").ok_or_else(|| {
+        TranslateError::new("LLM response has unexpected shape: no choices[0].message.content")
     })?;
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
+    if content.as_str().is_some() {
         return Err(TranslateError::new(
             "LLM response contained no text (the model may be out of context or refuse the request)",
         ));
     }
-    Ok(trimmed.to_string())
+    Err(TranslateError::new(
+        "LLM response message content is not text (the model may refuse to answer or the server may be streaming)",
+    ))
 }
 
 /// Classifies a non-success HTTP response into its user-facing
@@ -504,6 +532,46 @@ mod tests {
     #[test]
     fn empty_content_is_a_translate_error() {
         let err = parse_chat_completion(r#"{"choices":[{"message":{"content":"   "}}]}"#).unwrap_err();
+        assert!(err.message.contains("no text"), "was: {}", err.message);
+    }
+
+    // ---- Reasoning-model shapes (LM Studio splits thinking into
+    // reasoning_content; a model that spends its whole turn thinking closes
+    // with content "" — the recorded golden shape is
+    // fixtures/openai/success_reasoning_only.json) ----
+
+    #[test]
+    fn reasoning_content_answers_when_content_is_empty() {
+        let body = include_str!("../fixtures/openai/success_reasoning_only.json");
+        assert_eq!(
+            parse_chat_completion(body).unwrap(),
+            "ดูเหมือนว่าสิ่งนี้ถูกสร้างขึ้นมาเมื่อวานเลย"
+        );
+    }
+
+    #[test]
+    fn whitespace_content_falls_back_to_reasoning() {
+        let body = r#"{"choices":[{"message":{"content":"   ","reasoning_content":"คำตอบ"}}]}"#;
+        assert_eq!(parse_chat_completion(body).unwrap(), "คำตอบ");
+    }
+
+    #[test]
+    fn nonempty_content_wins_over_reasoning_content() {
+        // Reasoning models that answered normally fill both fields: content
+        // is the answer, reasoning_content the thinking — never mix them up.
+        let body = r#"{"choices":[{"message":{"content":"คำแปล","reasoning_content":"ความคิด"}}]}"#;
+        assert_eq!(parse_chat_completion(body).unwrap(), "คำแปล");
+    }
+
+    #[test]
+    fn openrouter_reasoning_field_is_a_fallback_too() {
+        let body = r#"{"choices":[{"message":{"content":"","reasoning":"the answer"}}]}"#;
+        assert_eq!(parse_chat_completion(body).unwrap(), "the answer");
+    }
+
+    #[test]
+    fn empty_content_without_reasoning_still_errors() {
+        let err = parse_chat_completion(r#"{"choices":[{"message":{"content":""}}]}"#).unwrap_err();
         assert!(err.message.contains("no text"), "was: {}", err.message);
     }
 

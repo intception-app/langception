@@ -39,6 +39,7 @@ const catalogPath = path.join(releases, "catalog.json");
 
 // ---- 2. pack.json: the fields the catalog copies ----
 const ID = /^[a-z0-9]+(-[a-z0-9]+)*$/;
+const WINDOWS_RESERVED_ID = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/;
 const VERSION = /^(\d+)\.(\d+)\.(\d+)$/;
 const errors = [];
 const err = (m) => errors.push(m);
@@ -47,6 +48,7 @@ const manifest = JSON.parse(fs.readFileSync(path.join(dir, "pack.json"), "utf8")
 const { id, name, version } = manifest;
 if (!isText(id)) err('pack.json "id" must be non-empty text');
 else if (!ID.test(id)) err(`pack.json id "${id}" is not lowercase letters and digits joined by "-"`);
+else if (WINDOWS_RESERVED_ID.test(id)) err(`pack.json id "${id}" is a folder name Windows reserves. Use another name.`);
 else if (id !== path.basename(dir)) err(`pack.json id "${id}" differs from folder name "${path.basename(dir)}"`);
 if (!isText(name)) err('pack.json "name" must be non-empty text');
 if (!isText(version)) err('pack.json "version" must be non-empty text');

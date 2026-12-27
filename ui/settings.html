@@ -143,6 +143,10 @@
           <svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M10 4v4"/><path d="M2 8h20"/><path d="M6 4v4"/></svg>
           <span data-i18n="settings.tab.profiles">Profiles</span>
         </button>
+        <button class="tab" data-tab="packs">
+          <svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 8 6 6"/><path d="m4 14 6-6 2-3"/><path d="M2 5h12"/><path d="M7 2h1"/><path d="m22 22-5-10-5 10"/><path d="M14 18h6"/></svg>
+          <span data-i18n="settings.tab.translation_packs">Translation Packs</span>
+        </button>
         <button class="tab" data-tab="text-style">
           <svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 7 4 4 20 4 20 7"/><line x1="9" x2="15" y1="20" y2="20"/><line x1="12" x2="12" y1="4" y2="20"/></svg>
           <span data-i18n="settings.tab.text_style">Text Style</span>
@@ -717,6 +721,29 @@
             <span class="hint" data-i18n="settings.profiles.zones.draw_hint">Drag a rectangle over the app's visible window.</span>
           </div>
           </div>
+        </div>
+      </section>
+
+      <section id="tab-packs" class="page">
+        <!-- Translation Packs (translation-pack-catalog ticket 03): every pack
+             the catalog offers, each with its state on this device. The
+             catalog is read on the tab's first click and on ↻, never at
+             launch (settings.js); the folder button re-reads it, the way the
+             Profiles tab's folder button re-reads the pack list. -->
+        <div class="page-head">
+          <div class="page-head-text">
+            <h2 data-i18n="settings.translation_packs.title" data-i18n-title="settings.translation_packs.hint">Translation Packs</h2>
+            <p class="lede hint" data-i18n="settings.translation_packs.lede">Pre-translated dialogue for one game. Download a pack here, then bind it to a Profile.</p>
+          </div>
+          <span class="page-head-actions">
+            <button id="packs-refresh" class="btn small" data-i18n-title="settings.translation_packs.refresh_title" title="Read the pack list again" aria-label="Read the pack list again">↻</button>
+            <button id="packs-folder" class="btn small" data-i18n="settings.profiles.packs_folder_btn">Open packs folder</button>
+          </span>
+        </div>
+        <div class="settings-section searchable-card">
+          <p id="packs-note" class="hint hidden"></p>
+          <ul id="packs-list" class="packs"></ul>
+          <p id="packs-empty" class="empty hidden" data-i18n="settings.translation_packs.empty">No packs on this device yet.</p>
         </div>
       </section>
 

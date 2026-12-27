@@ -190,6 +190,17 @@ h3[data-i18n-title]::after,
   margin-bottom: 4px;
 }
 .page-head h2 { margin-bottom: 0; }
+/* The right-hand slot holds one action on every page but Translation Packs,
+   whose two (↻ and the folder button) stay together. Its long lede pushes
+   them to a line of their own at this window width, and the auto margin
+   keeps that line on the right, where the slot is. */
+.page-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  margin-left: auto;
+}
 
 /* The Engines head's live pipeline pill (the mock's emerald
    "Active: …" chip): filled only from the SAVED engine selection, never
@@ -401,6 +412,8 @@ h3[data-i18n-title]::after,
   overflow: hidden;
 }
 .pack-row .pack-progress .pack-progress-fill {
+  /* A span is inline: block is what lets the width and height apply. */
+  display: block;
   height: 100%;
   width: 0;
   background: var(--accent);
@@ -419,6 +432,34 @@ h3[data-i18n-title]::after,
 .pack-row .pack-actions { display: inline-flex; gap: 6px; flex: none; }
 .pill.dl { background: rgba(245, 158, 11, 0.16); color: var(--accent); border-color: rgba(245, 158, 11, 0.4); }
 .pill.warn { background: rgba(251, 191, 36, 0.14); color: var(--accent-2); border-color: rgba(251, 191, 36, 0.4); }
+
+/* ---- Translation Pack rows (translation-pack-catalog ticket 03) ---- The
+   tab reuses the pack-row geometry above and adds what the Model Pack rows
+   never needed. A row stacks its headline and the hint lines under it (the
+   row's error, a local pack's note, a failed download's message), so the
+   headline is a flex line of its own inside the row. The tags wrap under a
+   long name instead of pushing the row past the window, and a tag wider
+   than the space left for it ellipsizes. */
+#tab-packs .pack-row { display: block; }
+#tab-packs .pack-main { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+#tab-packs .pack-left { flex-wrap: wrap; row-gap: 2px; }
+#tab-packs .pack-tag {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#tab-packs .pack-row > .hint { margin-top: 4px; }
+/* A raw diagnostic can be one long token (a URL, a path): wrap it rather
+   than scroll the page sideways. */
+#tab-packs .hint { overflow-wrap: anywhere; }
+/* The card's first visible child starts flush with its padding: the note
+   when there is one, else the rows or the empty state. */
+#tab-packs .packs,
+#tab-packs .empty { margin-top: 0; }
+#tab-packs #packs-note:not(.hidden) { margin-bottom: 8px; }
 
 /* ---- Pipeline card (redesign 2): the mock's primary card ---- head =
    icon + title/lede left, the mini flow (OCR → Translator → Fallback)

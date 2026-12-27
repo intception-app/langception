@@ -78,6 +78,12 @@ for (const tab of document.querySelectorAll(".tab")) {
         loadTranslationPacks().catch((e) => toast(String(e), "error"));
       }
     }
+    // The Translation Packs tab reads the catalog the first time it is
+    // opened, and never before: launch makes no request.
+    if (tab.dataset.tab === "packs" && !catalogLoaded) {
+      catalogLoaded = true;
+      loadPackCatalog();
+    }
     // The Engines tab loads the engine settings the first time it is opened
     // (the wizard loads them at show time — its upgrade action merges with
     // the saved keys).
@@ -1182,7 +1188,8 @@ function loadGeneral(status) {
 
 // A live UI-Language switch: re-resolve the dictionaries (applyStatic runs
 // inside init), then re-render the JS-generated strings this window has
-// already baked — glossary rows, profile cards, the OCR packs' pills.
+// already baked — glossary rows, profile cards, the OCR packs' pills, the
+// Translation Pack rows and their note.
 // Everything else re-renders on its next event anyway. Two callers: the
 // General tab's save below, and the engine-state broadcast when a UI
 // Language was saved while this page needed to follow (ticket 61: the
@@ -1199,6 +1206,7 @@ async function applyUiLanguage(lang, status) {
   // The pill's sentence re-bakes in the new language too (its words come
   // from the re-composed option labels).
   updateActivePill();
+  renderPackCatalog();
 }
 
 // Ticket 39: the per-tab button's handler, extracted so the sticky footer's
@@ -2103,6 +2111,199 @@ document.getElementById("profile-zone-draw").addEventListener("click", async () 
   if (!selectedProfileId) return;
   try {
     await invoke("open_zone_picker", { mode: `profile:${selectedProfileId}` });
+  } catch (e) {
+    toast(String(e), "error");
+  }
+});
+
+// Translation Packs (translation-pack-catalog ticket 03) ----------------------
+// One row per pack the catalog offers, each with its state on this device.
+// The shell owns the catalog and the download (the spec's "no download
+// lifecycle": one awaited command answers a fresh catalog), so this page
+// holds one answer at a time and lays its own marks over it by row id: a
+// download awaited here, and one that was rejected.
+
+const packsList = document.getElementById("packs-list");
+const packsNote = document.getElementById("packs-note");
+const packsEmpty = document.getElementById("packs-empty");
+const packsRefreshBtn = document.getElementById("packs-refresh");
+
+let catalogLoaded = false; // the tab's first click reads; its later clicks do not
+let catalogRows = []; // the packs of the last answer
+let catalogError = null; // the catalogError of the last answer
+let catalogReading = false;
+let catalogRevision = 0; // the answers that became the rows; loadPackCatalog compares it
+const catalogDownloads = new Set(); // row ids whose download is awaited
+const catalogFailures = new Map(); // row id -> the message its download rejected with
+
+// A state's pill tone (a .pill modifier), its word and its action's label, as
+// suffixes of settings.translation_packs. A pack that is only on disk has no
+// action to offer.
+const CATALOG_STATE = {
+  "not-installed": ["", "state_not_installed", "download_btn"],
+  update: ["warn", "state_update", "update_btn"],
+  current: ["ok", "state_current", "redownload_btn"],
+  local: ["", "state_local", null],
+};
+
+const packWord = (key) => t(`settings.translation_packs.${key}`);
+
+// The headline is the Model Pack rows' (packRowEl): name and tags left, the
+// pill and the action right, the progress bar between while a download runs.
+// Under it sits one hint line for each thing the row has to say.
+function catalogRowEl(row) {
+  const [tone, word, action] = CATALOG_STATE[row.state];
+  const downloading = catalogDownloads.has(row.id);
+  const failure = catalogFailures.get(row.id);
+
+  const left = document.createElement("span");
+  left.className = "pack-left";
+  const name = document.createElement("span");
+  name.className = "pack-name";
+  name.textContent = row.name;
+  name.title = row.name;
+  left.append(name);
+  // Version and size are the catalog's: a pack that is only on disk has neither.
+  const tags = [];
+  if (row.version) tags.push(`v${row.version}`);
+  if (row.sizeBytes) tags.push(`(${mbText(row.sizeBytes)})`);
+  if (row.exe) tags.push(row.exe);
+  for (const text of tags) {
+    const tag = document.createElement("span");
+    tag.className = "pack-tag";
+    tag.textContent = text;
+    tag.title = text;
+    left.append(tag);
+  }
+
+  const pill = document.createElement("span");
+  pill.className = tone ? `pill ${tone}` : "pill";
+  pill.textContent = packWord(word);
+
+  // One action: a download in flight disables its own button, a rejected one
+  // offers Retry, and the state's label covers the rest.
+  const label = downloading ? "downloading" : failure ? "retry_btn" : action;
+  const actions = document.createElement("span");
+  actions.className = "pack-actions";
+  if (label) {
+    const button = document.createElement("button");
+    button.className = "btn small ghost";
+    button.textContent = packWord(label);
+    button.disabled = downloading;
+    button.addEventListener("click", () => downloadCatalogPack(row));
+    actions.append(button);
+  }
+
+  const main = document.createElement("span");
+  main.className = "pack-main";
+  main.append(left);
+  if (downloading) {
+    const bar = document.createElement("span");
+    bar.className = "pack-progress indeterminate";
+    const fill = document.createElement("span");
+    fill.className = "pack-progress-fill";
+    bar.append(fill);
+    main.append(bar);
+  }
+  main.append(pill, actions);
+
+  const li = document.createElement("li");
+  li.className = "pack-row";
+  li.append(main);
+  const notes = [];
+  if (failure) notes.push(failure);
+  if (row.error) notes.push(row.error);
+  if (row.state === "local") notes.push(packWord("local_note"));
+  for (const note of notes) {
+    const hint = document.createElement("p");
+    hint.className = "hint";
+    hint.textContent = note;
+    li.append(hint);
+  }
+  return li;
+}
+
+function renderPackCatalog() {
+  const note = catalogReading
+    ? t("settings.translation_packs.loading")
+    : catalogError
+      ? `${t("settings.translation_packs.catalog_error")} ${catalogError}`
+      : "";
+  packsNote.textContent = note;
+  packsNote.classList.toggle("hidden", !note);
+  packsList.replaceChildren(...catalogRows.map(catalogRowEl));
+  // The empty state waits for an answer: until one lands, while a read is
+  // out, and when the catalog could not be read, the note speaks instead.
+  packsEmpty.classList.toggle(
+    "hidden",
+    catalogRevision === 0 || catalogReading || Boolean(catalogError) || catalogRows.length > 0,
+  );
+  // applyStatic re-titles the button but has no seam for aria-label.
+  packsRefreshBtn.setAttribute("aria-label", t("settings.translation_packs.refresh_title"));
+}
+
+// The one place an answer becomes the rows, a read's or a download's. A null
+// or malformed answer is an empty list, as loadTranslationPacks reads one.
+function setPackCatalog(dto) {
+  catalogRevision += 1;
+  catalogRows = Array.isArray(dto?.packs) ? dto.packs : [];
+  catalogError = dto?.catalogError || null;
+  renderPackCatalog();
+}
+
+// One catalog read, for the tab's first click, ↻ and the folder button.
+async function loadPackCatalog() {
+  const revision = catalogRevision;
+  catalogReading = true;
+  renderPackCatalog();
+  try {
+    const dto = await invoke("get_translation_pack_catalog");
+    // A download that answered while this read was out replaced the rows with
+    // the later disk. This answer is the older one, so it lands nowhere.
+    if (revision === catalogRevision) setPackCatalog(dto);
+  } catch (e) {
+    // The shell reports an unreadable catalog inside the answer. A rejection
+    // is the command itself, shown the same way over the rows already listed.
+    catalogError = String(e);
+  } finally {
+    catalogReading = false;
+    renderPackCatalog();
+  }
+}
+
+async function downloadCatalogPack(row) {
+  catalogFailures.delete(row.id);
+  catalogDownloads.add(row.id);
+  renderPackCatalog();
+  try {
+    const dto = await invoke("download_translation_pack", { id: row.id });
+    setPackCatalog(dto);
+    const installed = catalogRows.find((p) => p.id === row.id) ?? row;
+    toast(
+      t("settings.translation_packs.installed", { name: installed.name, version: installed.version }),
+    );
+    // The Profiles tab's binding select lists the packs folder. That list
+    // loads once per page (the window is hidden, not closed), so it is
+    // reloaded here if this download is what changed the folder.
+    if (translationPacksLoaded) loadTranslationPacks().catch((e) => toast(String(e), "error"));
+  } catch (e) {
+    catalogFailures.set(row.id, String(e));
+    toast(String(e), "error");
+  } finally {
+    catalogDownloads.delete(row.id);
+    renderPackCatalog();
+  }
+}
+
+packsRefreshBtn.addEventListener("click", () => loadPackCatalog());
+
+// The folder is where a pack built outside the app is dropped in: the
+// catalog is read again once Explorer has been asked to open it, the way the
+// Profiles tab's folder button re-reads the pack list.
+document.getElementById("packs-folder").addEventListener("click", async () => {
+  try {
+    await invoke("open_translation_packs_folder");
+    await loadPackCatalog();
   } catch (e) {
     toast(String(e), "error");
   }

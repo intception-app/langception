@@ -7,6 +7,99 @@ Release (and appends the auto-generated commit list + Full Changelog
 link under it); a release with no section here fails the release build.
 See `docs/releasing.md` for the cut-a-release flow.
 
+## v0.5.0
+
+2026-12-28
+
+**TL;DR — Translation Packs: pre-translated game dialogue that the app
+looks up before the Translate Engine. Bind a Profile to a pack and its
+lines show instantly, with no engine call, while everything else still
+goes to your engine. The Results Window's Adjust button also moves in
+next to New Zone.**
+
+### Downloads
+
+| File | Size | What it is |
+| --- | --- | --- |
+| `Langception_0.5.0_x64-setup.exe` | ≈ 17 MB | Recommended — installs per-user, no admin prompt |
+| `Langception_0.5.0_x64-portable.zip` | ≈ 23 MB | Run from a folder, nothing installs |
+| `pp-ocrv6-small.zip` / `pp-ocrv6-medium.zip` / `pp-ocrv6-korean.zip` | 24.9 / 95.7 / 8.0 MB | OCR Model Packs — **you don't need to grab these by hand**; the app downloads the one a reading language needs, by itself (unchanged from v0.3.0) |
+
+### Features
+
+**Translation Packs — lines you pre-translated are shown as written.**
+Every captured line used to be translated live by the selected engine
+with one line of context, so small local models wobbled on idioms and
+spelled names differently from line to line, and cloud engines cost
+requests. A Translation Pack is a folder of pre-translated screen lines
+for one game, built outside the app and looked up before any engine:
+
+- Settings → Profiles gains a **Translation pack** select and a
+  **Chapter** select on every Profile, an **Open packs folder** button,
+  and a `↻` beside the pack select that reads the folder again.
+- A captured line that matches a pack line is shown from the pack,
+  instantly and the same way every time. It never reaches the engine
+  or the Translation Cache.
+- Matching forgives the screen: letter case, spacing, line breaks,
+  quotes, dashes, a missing full stop and look-alike letters never
+  matter. A dropped `?` or `!` is not forgiven — that line goes to the
+  engine.
+- A line that is not in the pack goes to your selected Translate
+  Engine exactly as before, with the pack's own Glossary merged under
+  yours: its names reach the engine for terms your Glossary lacks, and
+  your spelling wins where both have one.
+- The order is fixed: a whole-line pin in your Glossary, then the
+  Translation Pack, then the Translate Engine.
+- Pick a chapter to narrow the lookup to the part you are playing.
+- A pack line skips the engine, so it keeps the pack's own name
+  spellings and gendered wording, whatever Genderless Mode says.
+- Packs live in `translation_packs` beside `config.toml` — normally
+  `%APPDATA%\langception\translation_packs\`. **Open packs folder**
+  opens it. The list loads the first time the Profiles tab opens, so
+  press `↻` after dropping a pack in. The running translation needs no
+  refresh: it reads the pack from disk each time it starts — and it
+  restarts whenever the Profile's app comes back to the front.
+- Honest states here too: a pack that is missing, fails to load, or
+  was built for another Source Language is reported in the status
+  warnings and the app log, and translation continues through the
+  engine. The Debug window's read trace says "translated · translation
+  pack".
+- Packs are built outside the app. The folder format lives in this
+  repo: `.agents/skills/build-translation-pack/SKILL.md`, with the
+  validator a pack must pass.
+
+**The Results Window's Adjust button sits with the zone controls.** It
+moves from the window header to the config bar, right after New Zone —
+Zones mode reads New Zone, Adjust, Hide. Same button and shortcut; only
+its place changes.
+
+### Bug Fixes
+
+None — everything in this release is new functionality or docs. A
+Profile with no pack behaves exactly as before, and its saved settings
+are unchanged.
+
+### Docs
+
+- README lists the feature and where packs live.
+- `docs/manual-tests/translation-packs.md` is the checklist for a real
+  Windows session: a pack loading when translation starts, a pack line
+  on the overlay, and the warning for a pack that cannot load.
+- ADR-0009 records the design and the options it turned down.
+- The `build-translation-pack` skill holds the pack folder contract and
+  `scripts/validate_pack.mjs`.
+
+### Misc
+
+- One new dependency, `unicode-normalization`.
+- Every new string exists in the English and the Thai UI.
+- The Results Window's config bar now wraps below about 670 px wide,
+  where it wrapped below about 585 px, because its action group is
+  86 px wider.
+- Deferred until real captures show the need: forgiving OCR letter
+  errors, recognizing the start of a longer known line, and re-spelling
+  pack lines from your own Glossary.
+
 ## v0.4.1
 
 2026-12-26

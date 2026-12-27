@@ -439,6 +439,8 @@
   "settings.profiles.pack_label": "Translation Pack",
   "settings.profiles.pack_title": "แสดงบรรทัดที่แปลไว้ล่วงหน้าแทนการเรียกเอนจิน เมื่อบรรทัดที่จับได้ตรงกับบรรทัดใน Translation Pack ซึ่งอยู่ในโฟลเดอร์ translation_packs ข้าง config.toml",
   "settings.profiles.packs_folder_btn": "เปิดโฟลเดอร์ Translation Pack",
+  "settings.profiles.packs_refresh_title": "อ่านโฟลเดอร์ Translation Pack อีกครั้ง เพื่อแสดง Translation Pack ที่เพิ่มหลังเปิดหน้าตั้งค่า",
+  "settings.profiles.packs_refreshed": "รีเฟรช Translation Pack แล้ว",
   "settings.profiles.preset.inherit": "ใช้ค่าส่วนกลาง (ตั้งค่า → เอนจิน)",
   "settings.profiles.preset_label": "พรีเซ็ต System Prompt",
   "settings.profiles.preset_title": "พรีเซ็ต System Prompt ที่ใช้สร้างพรอมต์ LLM ขณะแอปของโปรไฟล์นี้เป็นหน้าต่างเบื้องหน้า (เฉพาะเอนจิน LLM)",

@@ -439,6 +439,8 @@
   "settings.profiles.pack_label": "Translation pack",
   "settings.profiles.pack_title": "Pre-translated lines shown instead of an engine call when a captured line matches one. Packs live in the translation_packs folder beside config.toml.",
   "settings.profiles.packs_folder_btn": "Open packs folder",
+  "settings.profiles.packs_refresh_title": "Read the packs folder again, to list a pack added after Settings opened.",
+  "settings.profiles.packs_refreshed": "Packs refreshed",
   "settings.profiles.preset.inherit": "Inherit global (Settings → Engines)",
   "settings.profiles.preset_label": "System prompt preset",
   "settings.profiles.preset_title": "The System Prompt Preset the LLM prompts are built from while this profile's app is foreground (LLM engines only)",

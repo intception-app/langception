@@ -1847,6 +1847,20 @@ document.getElementById("profile-packs-folder").addEventListener("click", async 
   }
 });
 
+// The pack list loads once per Settings page (translation-packs ticket 05),
+// and a pack can land in the folder afterwards, so the ↻ beside the pack
+// select reads the folder again.
+document.getElementById("profile-packs-refresh").addEventListener("click", async () => {
+  try {
+    await loadTranslationPacks();
+    renderProfilePackOptions();
+    renderProfileChapterOptions();
+    toast(t("settings.profiles.packs_refreshed"));
+  } catch (e) {
+    toast(String(e), "error");
+  }
+});
+
 // Ticket 39: the per-tab button's handler, extracted so the sticky footer's
 // Save-all can call it — same validation, same toasts; the boolean just
 // tells the footer whether the save went through.

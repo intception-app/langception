@@ -1,4 +1,4 @@
-# Manual smoke checklist — Translation Packs (tickets 01 to 03)
+# Manual smoke checklist — Translation Packs (tickets 01 to 03 and 05)
 
 The lookup rules, the config validation, the Glossary composition, and the Profile editor are covered by offline tests (`cargo test`, plus the scripted browser harness recipe `profiles-translation-pack.md` under `.zcode/skills/verify-langception/features/`). This checklist covers what only a real Windows session can show: a pack loading when the loop starts, a pack line replacing the overlay's translation, and the warning a user sees when a bound pack cannot load. Run once on a real machine.
 
@@ -17,6 +17,11 @@ The lookup rules, the config validation, the Glossary composition, and the Profi
 - [ ] **Chapters list**: choosing the pack fills the **Chapter** select with the pack's chapters. With no pack chosen, the select is disabled.
 - [ ] **Save and reopen**: choose a pack and a chapter, then save. Reopen Settings. Both selects show the saved choice. `config.toml` gains `translation_pack` and `translation_chapter` under the Profile's table.
 - [ ] **A missing pack stays selected**: remove the pack folder from disk while the binding is saved, then reopen Settings. The select shows the pack id with "not found". Saving an unrelated change keeps the binding.
+
+### Refreshing after files land
+
+- [ ] **A late pack lists**: start the app with an empty packs folder and open Settings → Profiles. Copy a pack into the folder. Click the ↻ button beside the pack select. The pack select offers it.
+- [ ] **The loop loads the pack on return**: bind the Profile to a pack id that is not on disk and start translation with the Profile's app in the foreground. The warning from "Missing pack" shows. Copy the pack into the folder, then switch back to the Profile's app. The overlay's blocks clear and come back, and the app log gains a `[loop] started` line containing `pack=<id> lines=<n>`. A pack line shows the pack's Thai.
 
 ### A pack line replaces the engine
 

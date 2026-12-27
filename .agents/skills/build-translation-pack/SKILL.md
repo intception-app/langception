@@ -55,6 +55,8 @@ Each JSONL line:
 
 The user picks one pack (and optionally one chapter). A captured line that matches a pack line is shown from the pack. Any other line goes to the selected Translate Engine, with the pack Glossary merged under the app's own Glossary (pack, then global, then Profile; the later wins).
 
+Packs live in the `translation_packs` folder beside the app's `config.toml`. Settings → Profiles → **Open packs folder** opens it. A pack copied there while the app is open lists on the Profiles tab after the `↻` beside the pack select is pressed. The loop needs no refresh: it reads the pack from disk each time the Profile's app comes back to the front.
+
 A pack line skips the engine, so its names and gender wording are whatever the pack says. Two guarantees keep that manageable:
 
 - A line whose `en` contains a glossary term carries that term's Thai in `th` (the validator checks it). The app can therefore swap in a different spelling from its own Glossary.

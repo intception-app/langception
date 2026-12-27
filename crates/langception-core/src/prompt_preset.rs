@@ -856,6 +856,8 @@ mod tests {
             engine: None,
             genderless: crate::profile::GenderlessOverride::Inherit,
             prompt_preset: Some(name.into()),
+            translation_pack: None,
+            translation_chapter: None,
             glossary: crate::glossary::Glossary::default(),
             zones: Vec::new(),
         }

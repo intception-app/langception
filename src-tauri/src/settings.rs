@@ -32,6 +32,7 @@ use langception_core::ports::{SourceLanguage, TARGET_LANGUAGE};
 use langception_core::profile::{GenderlessOverride, Profile};
 use langception_core::prompt::{BuiltinPreset, PromptTexts};
 use langception_core::prompt_preset::{ActivePromptPreset, EffectivePrompts};
+use langception_core::translation_pack::{discover, PackListing};
 use langception_core::update::UpdateCheckOutcome;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
@@ -1479,6 +1480,14 @@ pub struct ProfileDto {
     /// = inherit the global selection.
     #[serde(default)]
     pub prompt_preset: Option<String>,
+    /// The Profile's Translation Pack binding (translation-packs ticket 02):
+    /// a pack's folder id; `None`/empty = no pack.
+    #[serde(default)]
+    pub translation_pack: Option<String>,
+    /// The chapter of that pack to narrow the lookup to; `None`/empty = the
+    /// whole pack.
+    #[serde(default)]
+    pub translation_chapter: Option<String>,
 }
 
 /// Runs one edit against one stored Profile. Keeps id/glossary/zones
@@ -1559,6 +1568,18 @@ fn parse_prompt_preset(value: Option<&str>, config: &AppConfig) -> Result<Option
     Ok(preset.map(str::to_string))
 }
 
+/// A Profile's Translation Pack binding field (translation-packs ticket
+/// 02), read the way `engine` and `prompt_preset` are. Nothing is
+/// checked against disk here: config validation
+/// on commit rejects a chapter without a pack, and a pack that is not on
+/// disk is the loop start's to report (ADR-0009).
+fn parse_pack_binding(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
 fn parse_profile_dto(
     dto: ProfileDto,
 ) -> Result<
@@ -1605,9 +1626,32 @@ pub(crate) async fn list_fonts() -> Result<Vec<String>, String> {
         .map_err(|e| format!("background task failed: {e}"))
 }
 
+/// Every Translation Pack under the packs folder, for the Profiles tab's
+/// pack and chapter selectors (translation-packs ticket 03). Only the
+/// manifests are read ([`discover`]), so it is a plain sync command like
+/// the preset listing, and it never fails.
+#[tauri::command]
+pub(crate) fn list_translation_packs(app: AppHandle) -> Vec<PackListing> {
+    discover(&crate::shell::packs_root(&app.state::<AppState>().config_path))
+}
+
+/// The Profiles tab's "Open packs folder" button (translation-packs ticket
+/// 03): packs are built outside the app, so this is where the user drops
+/// one in. The folder does not exist until the first pack lands, and
+/// Explorer needs a real directory — created best-effort first, the same
+/// way the logs folder is opened.
+#[tauri::command]
+pub(crate) fn open_translation_packs_folder(app: AppHandle) {
+    let dir = crate::shell::packs_root(&app.state::<AppState>().config_path);
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::process::Command::new("explorer").arg(dir).spawn();
+}
+
 #[tauri::command]
 pub(crate) async fn create_profile(app: AppHandle, profile: ProfileDto) -> Result<String, String> {
     let prompt_preset = profile.prompt_preset.clone();
+    let translation_pack = parse_pack_binding(profile.translation_pack.as_deref());
+    let translation_chapter = parse_pack_binding(profile.translation_chapter.as_deref());
     let (name, exe, language, engine, genderless) = parse_profile_dto(profile)?;
     run_off_main(app, move |app| {
         let id = format!(
@@ -1629,6 +1673,8 @@ pub(crate) async fn create_profile(app: AppHandle, profile: ProfileDto) -> Resul
                 engine,
                 genderless,
                 prompt_preset,
+                translation_pack,
+                translation_chapter,
                 glossary: Glossary::default(),
                 zones: Vec::new(),
             });
@@ -1647,6 +1693,8 @@ pub(crate) async fn update_profile(
     profile: ProfileDto,
 ) -> Result<(), String> {
     let raw_preset = profile.prompt_preset.clone();
+    let translation_pack = parse_pack_binding(profile.translation_pack.as_deref());
+    let translation_chapter = parse_pack_binding(profile.translation_chapter.as_deref());
     let (name, exe, language, engine, genderless) = parse_profile_dto(profile)?;
     run_off_main(app, move |app| {
         // The binding resolves against the current config (the saved
@@ -1659,10 +1707,13 @@ pub(crate) async fn update_profile(
             profile.engine = engine;
             profile.genderless = genderless;
             profile.prompt_preset = prompt_preset;
+            profile.translation_pack = translation_pack;
+            profile.translation_chapter = translation_chapter;
             Ok(())
         })?;
         // While the edited profile is active the loop restarts so the new
-        // language/glossary/engine/prompt preset apply at once.
+        // language/glossary/engine/prompt preset/Translation Pack apply at
+        // once.
         profile_edited(app, &id);
         Ok(())
     })

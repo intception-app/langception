@@ -27,6 +27,7 @@ use langception_core::profile::{
     clamp_region_to_window, zone_in_window, GenderlessOverride, Profile, ProfileZone,
 };
 use langception_core::translate_cache::{CachingTranslateEngine, TranslationCache};
+use langception_core::translation_pack::{PackSelection, TranslationPack};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -215,6 +216,12 @@ pub struct ProfileStatus {
     /// The Profile's System Prompt Preset binding (ticket 43); `None` =
     /// inherit the global selection.
     pub prompt_preset: Option<String>,
+    /// The Profile's Translation Pack binding (translation-packs ticket 02):
+    /// the pack's folder id; `None` = no pack.
+    pub translation_pack: Option<String>,
+    /// The chapter of that pack the Profile is narrowed to; `None` = the
+    /// whole pack.
+    pub translation_chapter: Option<String>,
     pub glossary_terms: usize,
     pub zones: Vec<ProfileZoneStatus>,
     /// Whether this Profile is active right now (its app owns the
@@ -570,6 +577,8 @@ pub fn run() {
             crate::settings::hide_settings,
             crate::settings::get_ocr_pack_status,
             crate::settings::open_language_pack_settings,
+            crate::settings::list_translation_packs,
+            crate::settings::open_translation_packs_folder,
             crate::settings::get_about,
             crate::settings::get_engines,
             crate::settings::set_engines,
@@ -1581,6 +1590,8 @@ fn status_for(app: &AppHandle) -> Status {
                 engine: profile.engine.clone(),
                 genderless: genderless_code(profile.genderless).to_string(),
                 prompt_preset: profile.prompt_preset.clone(),
+                translation_pack: profile.translation_pack.clone(),
+                translation_chapter: profile.translation_chapter.clone(),
                 glossary_terms: profile.glossary.0.len(),
                 zones: profile
                     .zones
@@ -1682,7 +1693,7 @@ fn genderless_code(override_: GenderlessOverride) -> &'static str {
 /// capture target (zones / full-screen monitor) otherwise. Everything the
 /// pipeline reads at start follows it: Source Language, Glossary layer,
 /// engine choice, Genderless override, System Prompt Preset binding,
-/// Excluded Blocks.
+/// Translation Pack binding, Excluded Blocks.
 struct EffectiveTarget {
     profile_id: Option<String>,
     /// The matched app's foreground window (screen px); `Some` iff a
@@ -1701,6 +1712,10 @@ struct EffectiveTarget {
     /// The Profile's System Prompt Preset binding (ticket 43; `None` =
     /// inherit the global selection, or no Profile matched).
     prompt_preset: Option<String>,
+    /// The Profile's Translation Pack binding (translation-packs ticket 02);
+    /// `None` on the global target and for a Profile that binds no pack.
+    /// Resolved against disk by [`build_pipeline`].
+    translation_pack: Option<PackSelection>,
 }
 
 /// Computes the target for the current foreground app against `config`.
@@ -1722,6 +1737,7 @@ fn effective_target(app: &AppHandle, config: &AppConfig) -> EffectiveTarget {
             engine: profile.engine.clone(),
             genderless: profile.effective_genderless(config.genderless),
             prompt_preset: profile.prompt_preset.clone(),
+            translation_pack: profile.translation_pack_selection(),
         };
     }
     EffectiveTarget {
@@ -1734,12 +1750,183 @@ fn effective_target(app: &AppHandle, config: &AppConfig) -> EffectiveTarget {
         engine: None,
         genderless: config.genderless,
         prompt_preset: None,
+        translation_pack: None,
     }
+}
+
+/// Why a Profile's bound Translation Pack is not in force
+/// (translation-packs ticket 02, ADR-0009). Neither is a start failure:
+/// the loop runs without the pack and the cause is shown and logged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PackSkipped {
+    /// The folder is not there, or does not load; the loader's own message.
+    NotLoaded(String),
+    /// The pack states a source language and it is not the one this
+    /// Profile reads — its lines could never match the screen.
+    OtherSourceLanguage { built_for: String, reads: String },
+}
+
+impl PackSkipped {
+    /// The app log's line (diagnostics stay English, like every log line).
+    fn log_line(&self, pack: &str) -> String {
+        match self {
+            PackSkipped::NotLoaded(reason) => {
+                format!("\"{pack}\" not loaded: {reason} — translating without the pack")
+            }
+            PackSkipped::OtherSourceLanguage { built_for, reads } => format!(
+                "\"{pack}\" skipped: built for source language \"{built_for}\", but the Profile \
+                 reads \"{reads}\" — translating without the pack"
+            ),
+        }
+    }
+}
+
+/// The packs folder: `translation_packs` beside the config file, derived
+/// the same way the Translation Cache's file is (ADR-0009: "Packs live in
+/// `translation_packs` beside `config.toml`"). The one definition — the
+/// Settings page's pack listing resolves against it too.
+pub(crate) fn packs_root(config_path: &Path) -> PathBuf {
+    config_path.with_file_name("translation_packs")
+}
+
+/// Loads the Profile's bound Translation Pack for the target's Source
+/// Language: the loader's own verdict first, then the manifest's
+/// `source_lang` when it states one. A pack that states no source language
+/// is trusted for any Profile. Pure — the caller owns the warnings.
+fn load_translation_pack(
+    root: &Path,
+    selection: &PackSelection,
+    language: SourceLanguage,
+) -> Result<Arc<TranslationPack>, PackSkipped> {
+    let pack = TranslationPack::load(root, selection)
+        .map_err(|error| PackSkipped::NotLoaded(error.to_string()))?;
+    if let Some(built_for) = pack
+        .manifest()
+        .source_lang
+        .as_deref()
+        .map(str::trim)
+        .filter(|built_for| !built_for.is_empty())
+    {
+        if !built_for.eq_ignore_ascii_case(language.code()) {
+            return Err(PackSkipped::OtherSourceLanguage {
+                built_for: built_for.to_string(),
+                reads: language.code().to_string(),
+            });
+        }
+    }
+    Ok(Arc::new(pack))
+}
+
+/// The status warning for a Translation Pack that is not in force
+/// (translation-packs ticket 02), through the notices seam (ticket 62): it
+/// names the pack and the cause, and says what happens instead. Thai
+/// wording per ticket 63 — every user-visible string has both — with
+/// "Translation Pack" kept as the name in Thai too: it is CONTEXT.md's
+/// term and the one the user writes, so the app never coins a second name.
+fn pack_warning_text(lang: UiLanguage, pack: &str, skipped: &PackSkipped) -> String {
+    match (lang, skipped) {
+        (UiLanguage::En, PackSkipped::NotLoaded(reason)) => format!(
+            "Translation pack \"{pack}\" could not be loaded: {reason} — lines are translated \
+             by the engine instead."
+        ),
+        (
+            UiLanguage::En,
+            PackSkipped::OtherSourceLanguage { built_for, reads },
+        ) => format!(
+            "Translation pack \"{pack}\" was built for {built_for} text, but this Profile reads \
+             {reads} — it is skipped, and lines are translated by the engine."
+        ),
+        (UiLanguage::Th, PackSkipped::NotLoaded(reason)) => format!(
+            "ไม่สามารถโหลด Translation Pack \"{pack}\" ได้: {reason} — บรรทัดต่าง ๆ จะแปลด้วยเอนจินแทน"
+        ),
+        (
+            UiLanguage::Th,
+            PackSkipped::OtherSourceLanguage { built_for, reads },
+        ) => format!(
+            "Translation Pack \"{pack}\" สร้างไว้สำหรับภาษาต้นทาง {built_for} แต่โปรไฟล์นี้อ่าน {reads} \
+             — จะข้าม Translation Pack นี้ และบรรทัดต่าง ๆ จะแปลด้วยเอนจินแทน"
+        ),
+    }
+}
+
+/// The Glossary in force with a Translation Pack (translation-packs ticket
+/// 02, ADR-0009): the Pack Glossary first, the target's own Glossary
+/// merged over it — so an app entry (global or Profile) wins on conflict
+/// and the pack's other terms still ride into prompts in both Reading
+/// Modes. Without a pack the target's Glossary passes through untouched.
+fn glossary_with_pack(pack_glossary: Option<&Glossary>, target: &Glossary) -> Glossary {
+    let Some(pack_glossary) = pack_glossary else {
+        return target.clone();
+    };
+    let mut merged = pack_glossary.clone();
+    merged.merge(target);
+    merged
+}
+
+/// What the `[loop] started` summary line (ticket 27) says, captured before
+/// the pipeline moves into the orchestrator and rendered by
+/// [`launch_summary`] — a pure function, so the line's shape (including
+/// "no pack in force, no pack token") is pinned by test.
+struct LaunchSummary<'a> {
+    reading: &'static str,
+    /// The engine that answers: the fused engine's name, else the
+    /// Translate Engine's.
+    engine: String,
+    ocr: &'static str,
+    source: &'static str,
+    zone_count: usize,
+    /// The active Profile's name (`None` = the global target).
+    profile: Option<&'a str>,
+    context_translations: u32,
+    /// The Translation Pack in force (translation-packs ticket 02), when
+    /// one loaded.
+    pack: Option<&'a TranslationPack>,
+    /// The preset note: the SAME resolution the loop's prompts were built
+    /// from, so the log can never name a preset the version tags do not.
+    preset: &'a str,
+}
+
+/// The `[loop] started` line. Engine switches are visible here — an active
+/// Profile swaps the engine, so its name is part of the line; the System
+/// Prompt Preset (ticket 42) pairs with the version tag in the prompts
+/// this loop sends (ticket 43); Translation Context (ticket 44) is named
+/// only while on; and the Translation Pack (translation-packs ticket 02)
+/// adds one token — `pack=<id>[/<chapter>] lines=<n>` — only when one is in
+/// force, so a loop without a pack logs exactly the line it logged before
+/// the feature.
+fn launch_summary(summary: &LaunchSummary) -> String {
+    let profile_note = summary
+        .profile
+        .map(|name| format!(", profile=\"{name}\""))
+        .unwrap_or_default();
+    let context_note = if summary.context_translations > 0 {
+        format!(", context={}", summary.context_translations)
+    } else {
+        String::new()
+    };
+    let pack_note = match summary.pack {
+        Some(pack) => {
+            let selection = pack.selection();
+            let chapter = selection
+                .chapter
+                .as_deref()
+                .map(|chapter| format!("/{chapter}"))
+                .unwrap_or_default();
+            format!(", pack={}{} lines={}", selection.pack, chapter, pack.len())
+        }
+        None => String::new(),
+    };
+    format!(
+        "started — reading={} engine={} ocr={} source={} zones={}{profile_note}{context_note}{pack_note}, \
+         prompt_preset=\"{}\"",
+        summary.reading, summary.engine, summary.ocr, summary.source, summary.zone_count, summary.preset,
+    )
 }
 
 /// The real Windows pipeline for translation passes: adapters wired to the
 /// effective Source Language and the global cadence, plus the effective
-/// Glossary layer. In fused reading mode (ticket 12) `fused` is `Some` and
+/// Glossary layer — with a Translation Pack in force, the Pack Glossary
+/// merged under it. In fused reading mode (ticket 12) `fused` is `Some` and
 /// the vision engine replaces the OCR + translate stages (the translate
 /// engine is still built — the fused path simply never calls it).
 struct Pipeline {
@@ -1759,12 +1946,41 @@ struct Pipeline {
     /// the version tags do, derived from this one resolution rather than
     /// recomputed.
     prompts: langception_core::prompt_preset::EffectivePrompts,
+    /// The Translation Pack in force (translation-packs ticket 02, ADR-0009):
+    /// handed to the orchestrator beside the Glossary, and the source of
+    /// the Pack Glossary already merged into `glossary`. `None` when the
+    /// target binds no pack or the bound one could not be used.
+    translation_pack: Option<Arc<TranslationPack>>,
 }
 
 fn build_pipeline(app: &AppHandle, config: &AppConfig, target: &EffectiveTarget) -> Result<Pipeline, String> {
     let fused = match config.reading {
         ReadingMode::Fused => Some(build_fused_engine(config, target.engine.as_deref())?),
         ReadingMode::Ocr => None,
+    };
+    // The Translation Pack (translation-packs ticket 02, ADR-0009) loads
+    // here, once per pipeline. One that cannot be used leaves `None`: the
+    // loop still starts and translates through the engine.
+    let translation_pack = match &target.translation_pack {
+        Some(selection) => {
+            let state = app.state::<AppState>();
+            let root = packs_root(&state.config_path);
+            match load_translation_pack(&root, selection, target.language) {
+                Ok(pack) => Some(pack),
+                Err(skipped) => {
+                    push_warning(
+                        &state,
+                        pack_warning_text(ui_language(app), &selection.pack, &skipped),
+                    );
+                    crate::logging::log(
+                        "translation_pack",
+                        skipped.log_line(&selection.pack),
+                    );
+                    None
+                }
+            }
+        }
+        None => None,
     };
     // The fallback notice (ticket 31) lands in the status warnings and the
     // app log — the same surface the loop's engine errors use.
@@ -1816,7 +2032,12 @@ fn build_pipeline(app: &AppHandle, config: &AppConfig, target: &EffectiveTarget)
             fused_prompt_override: Some(prompts.screen_reading.clone()),
             prompt_preset: prompts.preset_label.clone(),
         },
-        glossary: target.glossary.clone(),
+        glossary: glossary_with_pack(
+            translation_pack
+                .as_deref()
+                .map(|pack| pack.glossary()),
+            &target.glossary,
+        ),
         // The capture source carries the Capture Visibility mask provider
         // (ticket 46): with the setting on it reports the two ordinary
         // windows' current rects per capture, and every consumer — frame
@@ -1835,6 +2056,7 @@ fn build_pipeline(app: &AppHandle, config: &AppConfig, target: &EffectiveTarget)
         )?,
         fused,
         prompts,
+        translation_pack,
     })
 }
 
@@ -2689,9 +2911,9 @@ fn start_loop(app: &AppHandle) -> Result<(), String> {
         }
     };
     // Launch summary inputs (ticket 27), captured before the pipeline and
-    // the zone list move into the orchestrator. The preset note reads the
-    // SAME resolution the loop's prompts were built from, so the log can
-    // never name a preset the version tags do not.
+    // the zone list move into the orchestrator; the Translation Pack is
+    // kept as its `Arc` (translation-packs ticket 02) so the summary can
+    // name it after the orchestrator has taken it.
     let loop_engine = pipeline
         .fused
         .as_ref()
@@ -2703,6 +2925,7 @@ fn start_loop(app: &AppHandle) -> Result<(), String> {
         .preset_label
         .clone()
         .unwrap_or_else(|| config.active_prompt_preset().code().to_string());
+    let translation_pack = pipeline.translation_pack.clone();
     let zone_count = target.zones.len();
     apply_watching_nothing(app, target.zones.is_empty());
     let _ = state.zones_tx.send(target.zones);
@@ -2737,6 +2960,7 @@ fn start_loop(app: &AppHandle) -> Result<(), String> {
         events_tx,
     )
     .with_fused(pipeline.fused)
+    .with_translation_pack(pipeline.translation_pack)
     .with_suspended_rx(suspended_rx)
     .with_context_rx(context_rx);
     let orchestrator_task = tauri::async_runtime::spawn(orchestrator.run());
@@ -2748,36 +2972,24 @@ fn start_loop(app: &AppHandle) -> Result<(), String> {
     });
     drop(running);
 
-    // The launch summary (ticket 27): engine switches are visible here —
-    // an active Profile swaps the engine, so its name is part of the line.
-    // The System Prompt Preset (ticket 42) pairs with the version tag in
-    // the prompts this loop sends, so a log explains what produced them —
-    // the Profile's binding when one is in force (ticket 43), the global
-    // selection otherwise.
-    let profile_note = target
+    let profile = target
         .profile_id
         .as_ref()
         .and_then(|id| config.profiles.iter().find(|p| p.id == *id))
-        .map(|p| format!(", profile=\"{}\"", p.name))
-        .unwrap_or_default();
-    // Translation Context (ticket 44): named only while on, pairing with
-    // the prompt section the loop's LLM engines render.
-    let context_note = if config.context_translations > 0 {
-        format!(", context={}", config.context_translations)
-    } else {
-        String::new()
-    };
+        .map(|p| p.name.as_str());
     crate::logging::log(
         "loop",
-        format!(
-            "started — reading={} engine={} ocr={} source={} zones={zone_count}{profile_note}{context_note}, \
-             prompt_preset=\"{}\"",
-            config.reading.code(),
-            loop_engine,
-            pipeline.ocr_name,
-            target.language.code(),
-            preset_note,
-        ),
+        launch_summary(&LaunchSummary {
+            reading: config.reading.code(),
+            engine: loop_engine,
+            ocr: pipeline.ocr_name,
+            source: target.language.code(),
+            zone_count,
+            profile,
+            context_translations: config.context_translations,
+            pack: translation_pack.as_deref(),
+            preset: &preset_note,
+        }),
     );
 
     apply_state(app);
@@ -4525,7 +4737,8 @@ fn run_one_shot(
         excluded_rx,
         events_tx,
     )
-    .with_fused(pipeline.fused);
+    .with_fused(pipeline.fused)
+    .with_translation_pack(pipeline.translation_pack);
 
     let task_app = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -5044,6 +5257,268 @@ mod tests {
                 "key {key:?} is referenced by a page but missing from en.json — it would render as the raw key"
             );
         }
+    }
+
+    // ---- Translation Pack (translation-packs ticket 02, ADR-0009) ----
+
+    /// A Glossary from `(term, Thai)` pairs.
+    fn glossary_of(entries: &[(&str, &str)]) -> Glossary {
+        Glossary(
+            entries
+                .iter()
+                .map(|(term, thai)| (term.to_string(), thai.to_string()))
+                .collect(),
+        )
+    }
+
+    /// A two-chapter pack (`ch-1`: 2 lines, `ch-2`: 3 lines) whose manifest
+    /// states source language "en", written into a fresh temp folder per
+    /// `tag`. The caller removes the folder when done.
+    fn pack_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "langception-shell-pack-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("game");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("pack.json"),
+            r#"{ "id": "game", "name": "Game", "source_lang": "en", "target_lang": "th" }"#,
+        )
+        .unwrap();
+        for (file, lines) in [("ch-1.jsonl", 2), ("ch-2.jsonl", 3)] {
+            let text: String = (0..lines)
+                .map(|i| {
+                    format!(
+                        "{}\n",
+                        serde_json::json!({ "en": format!("Line {i}."), "th": format!("บรรทัด {i}") })
+                    )
+                })
+                .collect();
+            std::fs::write(dir.join(file), text).unwrap();
+        }
+        root
+    }
+
+    fn pack_selection(chapter: Option<&str>) -> PackSelection {
+        PackSelection {
+            pack: "game".to_string(),
+            chapter: chapter.map(str::to_string),
+        }
+    }
+
+    /// The Glossary composed with a Translation Pack: the Pack Glossary
+    /// rides under the Glossary in force, so an app entry wins over the
+    /// pack's for the same term and both sides' other terms survive.
+    #[test]
+    fn the_composed_glossary_puts_the_app_entry_over_the_pack_entry() {
+        let pack = glossary_of(&[("Vertin", "จาก Translation Pack"), ("Lilya", "ลิลย่า")]);
+        let app = glossary_of(&[("Vertin", "เวอร์ติน"), ("Regulus", "เรกุลุส")]);
+
+        let composed = glossary_with_pack(Some(&pack), &app);
+        assert_eq!(
+            composed.lookup("vertin"),
+            Some("เวอร์ติน".to_string()),
+            "the app's entry wins on conflict"
+        );
+        assert_eq!(
+            composed.lookup("lilya"),
+            Some("ลิลย่า".to_string()),
+            "a pack-only term rides along"
+        );
+        assert_eq!(
+            composed.lookup("regulus"),
+            Some("เรกุลุส".to_string()),
+            "an app-only term stays"
+        );
+        assert_eq!(composed.0.len(), 3);
+
+        // Without a pack the Glossary in force passes through untouched.
+        assert_eq!(glossary_with_pack(None, &app), app);
+    }
+
+    /// The launch summary line (ticket 27) is byte-for-byte what it was
+    /// before the Translation Pack when no pack is in force: the pack
+    /// token is added, never a slot reserved.
+    #[test]
+    fn the_launch_summary_line_is_unchanged_without_a_pack() {
+        // A Profile in force, Translation Context on.
+        let line = launch_summary(&LaunchSummary {
+            reading: "ocr",
+            engine: "google".to_string(),
+            ocr: "windows",
+            source: "en",
+            zone_count: 2,
+            profile: Some("Reverse: 1999"),
+            context_translations: 5,
+            pack: None,
+            preset: "game",
+        });
+        assert_eq!(
+            line,
+            "started — reading=ocr engine=google ocr=windows source=en zones=2, \
+             profile=\"Reverse: 1999\", context=5, prompt_preset=\"game\""
+        );
+
+        // The bare global shape.
+        let bare = launch_summary(&LaunchSummary {
+            reading: "fused",
+            engine: "gemini".to_string(),
+            ocr: "windows",
+            source: "ja",
+            zone_count: 0,
+            profile: None,
+            context_translations: 0,
+            pack: None,
+            preset: "general",
+        });
+        assert_eq!(
+            bare,
+            "started — reading=fused engine=gemini ocr=windows source=ja zones=0, \
+             prompt_preset=\"general\""
+        );
+    }
+
+    /// With a pack in force the summary names it, its chapter when the
+    /// Profile narrowed it, and how many lines it holds.
+    #[test]
+    fn the_launch_summary_line_names_the_pack_its_chapter_and_its_lines() {
+        /// The same loop facts, with whatever pack is in force.
+        fn summary(pack: Option<&TranslationPack>) -> LaunchSummary<'_> {
+            LaunchSummary {
+                reading: "ocr",
+                engine: "google".to_string(),
+                ocr: "windows",
+                source: "en",
+                zone_count: 1,
+                profile: Some("Game"),
+                context_translations: 0,
+                pack,
+                preset: "general",
+            }
+        }
+
+        let root = pack_root("summary");
+        let whole = TranslationPack::load(&root, &pack_selection(None)).unwrap();
+        let line = launch_summary(&summary(Some(&whole)));
+        assert_eq!(
+            line,
+            "started — reading=ocr engine=google ocr=windows source=en zones=1, \
+             profile=\"Game\", pack=game lines=5, prompt_preset=\"general\""
+        );
+
+        let chapter = TranslationPack::load(&root, &pack_selection(Some("ch-1"))).unwrap();
+        let line = launch_summary(&summary(Some(&chapter)));
+        assert!(
+            line.contains("profile=\"Game\", pack=game/ch-1 lines=2, prompt_preset="),
+            "{line}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A pack states its source language, and a Profile reading another
+    /// one could never match its lines: it is skipped with that reason.
+    /// The same Profile reading the pack's language loads it; a missing
+    /// pack is "not loaded"; a pack that states nothing is trusted.
+    #[test]
+    fn a_pack_built_for_another_source_language_is_skipped_with_the_reason() {
+        let root = pack_root("source-language");
+
+        let skipped = load_translation_pack(&root, &pack_selection(None), SourceLanguage::Ja)
+            .unwrap_err();
+        assert_eq!(
+            skipped,
+            PackSkipped::OtherSourceLanguage {
+                built_for: "en".to_string(),
+                reads: "ja".to_string()
+            }
+        );
+        assert!(
+            load_translation_pack(&root, &pack_selection(None), SourceLanguage::En).is_ok(),
+            "the Profile reading English uses it"
+        );
+
+        let missing = PackSelection {
+            pack: "nope".to_string(),
+            chapter: None,
+        };
+        assert!(
+            matches!(
+                load_translation_pack(&root, &missing, SourceLanguage::En),
+                Err(PackSkipped::NotLoaded(_))
+            ),
+            "a missing pack is reported as not loaded"
+        );
+
+        let silent = root.join("silent");
+        std::fs::create_dir_all(&silent).unwrap();
+        std::fs::write(
+            silent.join("pack.json"),
+            r#"{ "id": "silent", "name": "Silent" }"#,
+        )
+        .unwrap();
+        let unstated = PackSelection {
+            pack: "silent".to_string(),
+            chapter: None,
+        };
+        assert!(
+            load_translation_pack(&root, &unstated, SourceLanguage::Ko).is_ok(),
+            "a pack that states no source language is trusted for any Profile"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The status warning for a pack that is not in force (ticket 02 of
+    /// translation-packs): it names the pack and the cause, and says what
+    /// happens instead — in both UI Languages — and the app log's line
+    /// names the pack and the cause.
+    #[test]
+    fn the_pack_warning_names_the_pack_and_the_engine_fallback_in_both_languages() {
+        let not_loaded = PackSkipped::NotLoaded(
+            "translation pack not found: C:\\packs\\game\\pack.json".to_string(),
+        );
+        let text = pack_warning_text(UiLanguage::En, "game", &not_loaded);
+        assert!(
+            text.starts_with("Translation pack \"game\" could not be loaded: "),
+            "{text}"
+        );
+        assert!(text.contains("pack.json"), "carries the cause: {text}");
+        assert!(
+            text.ends_with("lines are translated by the engine instead."),
+            "says what happens instead: {text}"
+        );
+        let th = pack_warning_text(UiLanguage::Th, "game", &not_loaded);
+        assert!(th.contains("\"game\""), "names the pack: {th}");
+        assert!(th.contains("pack.json"), "carries the cause: {th}");
+        assert!(
+            th.contains("Translation Pack"),
+            "the name stays CONTEXT.md's term in Thai too: {th}"
+        );
+        assert_ne!(th, text, "the Thai arm carries Thai wording");
+
+        let other = PackSkipped::OtherSourceLanguage {
+            built_for: "en".to_string(),
+            reads: "ja".to_string(),
+        };
+        let text = pack_warning_text(UiLanguage::En, "game", &other);
+        assert!(text.contains("\"game\""), "{text}");
+        assert!(text.contains("en text") && text.contains("reads ja"), "{text}");
+        assert!(text.contains("engine"), "says what happens instead: {text}");
+        assert_ne!(pack_warning_text(UiLanguage::Th, "game", &other), text);
+
+        let logged = not_loaded.log_line("game");
+        assert!(
+            logged.contains("\"game\" not loaded: translation pack not found"),
+            "{logged}"
+        );
+        let logged = other.log_line("game");
+        assert!(
+            logged.contains("\"game\" skipped: built for source language \"en\""),
+            "{logged}"
+        );
     }
 }
 

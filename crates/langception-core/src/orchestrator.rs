@@ -1,9 +1,22 @@
 //! The translation loop: capture → change detection → read → multi-line
 //! merge (classic path only, ticket 23) → Excluded Block filter →
-//! per-block stability window → glossary short-circuit → translate
-//! (LLM engines get per-block prompt guidance: relevant Glossary entries +
-//! the Genderless instruction, ticket 11) → genderless scrub (ticket 08) →
-//! events, across every active Capture Zone.
+//! per-block stability window → glossary short-circuit → Translation Pack
+//! lookup (translation-packs ticket 02) → translate (LLM engines get
+//! per-block prompt guidance: relevant Glossary entries + the Genderless
+//! instruction, ticket 11) → genderless scrub (ticket 08) → events, across
+//! every active Capture Zone.
+//!
+//! Translation Packs (translation-packs ticket 02, ADR-0009) are a peer of
+//! the Glossary short-circuit: the three places that ask the Glossary
+//! whole-block pin before the engine — the classic fire, the one-shot pass,
+//! the fused block — also ask the pack, through one helper
+//! ([`Orchestrator::pre_engine_translation`]), in a fixed priority: Glossary
+//! pin, then pack line, then Translate Engine with its Translation Cache.
+//! A pack line is shown exactly as the pack wrote it (no Genderless scrub,
+//! ADR-0009) and never reaches the engine or the cache; a block that
+//! matches nothing goes to the engine exactly as before. The shell attaches
+//! one pack per loop start ([`Orchestrator::with_translation_pack`]);
+//! without one nothing changes.
 //!
 //! The read stage has two forms (ticket 12): the classic OCR pass feeding
 //! per-block translation, or — when a fused engine is attached — ONE
@@ -77,6 +90,7 @@ use crate::ports::{
     SourceLanguage, TextBlock, TranslateEngine, Zone,
 };
 use crate::sample::{sample_block_style, SampledStyle};
+use crate::translation_pack::TranslationPack;
 use async_trait::async_trait;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -95,6 +109,9 @@ pub enum Via {
     EngineCached,
     /// From a Glossary whole-block match (engine never called).
     Glossary,
+    /// From a Translation Pack line (translation-packs ticket 02, ADR-0009):
+    /// shown exactly as the pack wrote it, engine never called.
+    TranslationPack,
 }
 
 /// Which pipeline stage an error came from.
@@ -147,13 +164,17 @@ pub enum ReadDisposition {
     TranslatedEngineCached,
     /// Shown: a Glossary whole-block match pinned it (engine never called).
     TranslatedGlossary,
+    /// Shown: a Translation Pack line answered it (translation-packs ticket
+    /// 02, ADR-0009) — engine never called.
+    TranslatedPack,
     /// Shown: the fused vision call answered read + translation together
-    /// (ticket 12) — a Glossary pin on the answer doesn't change that the
-    /// read itself was fused.
+    /// (ticket 12) — a Glossary pin or a Translation Pack line on the
+    /// answer doesn't change that the read itself was fused.
     TranslatedFused,
     /// Shown: a fast-path matured fire ([`Self::fire_matured`]) off the
     /// read cached in the pending — no OCR ran this pass. Where the shown
-    /// Thai came from (engine / glossary) rides on the `Translated` event.
+    /// Thai came from (engine / glossary / pack) rides on the `Translated`
+    /// event.
     TranslatedCached,
     /// Suppressed by the shared fire path's dedup: the trimmed text equals
     /// the block's last SHOWN text, so nothing was re-requested or
@@ -201,6 +222,7 @@ impl From<Via> for ReadDisposition {
             Via::Engine => Self::TranslatedEngine,
             Via::EngineCached => Self::TranslatedEngineCached,
             Via::Glossary => Self::TranslatedGlossary,
+            Via::TranslationPack => Self::TranslatedPack,
         }
     }
 }
@@ -256,7 +278,8 @@ pub enum LoopEvent {
         /// call.
         ocr_ms: Option<u64>,
         /// Time spent producing translations during this pass — Translate
-        /// Engine calls and their Glossary short-circuits, matured
+        /// Engine calls and their pre-engine short-circuits (a Glossary
+        /// pin, a Translation Pack line), matured
         /// fast-path fires included (their engine time is this pass's
         /// cost). `None` when the stage never ran: the fused path (the
         /// translation rides the fused call's answer) and classic passes
@@ -506,8 +529,9 @@ struct PassTimings {
     fused_ms: Option<u64>,
     translate_ms: u64,
     /// The stage ran this pass: at least one fire attempt entered
-    /// [`Self::translate_and_emit`] — an engine call or a Glossary
-    /// short-circuit (ticket 50). A pass with zero fire attempts keeps it
+    /// [`Self::translate_and_emit`] — an engine call or a pre-engine answer
+    /// (Glossary pin or Translation Pack line). A pass with zero fire
+    /// attempts keeps it
     /// false, so `emit_timing` reports `translate_ms: None` instead of a
     /// lying `Some(0)`.
     translate_ran: bool,
@@ -570,6 +594,10 @@ pub struct Orchestrator {
     clock: Arc<dyn Clock>,
     config: LoopConfig,
     glossary: Glossary,
+    /// The Translation Pack in force (translation-packs ticket 02,
+    /// ADR-0009); `None` = no pack. A pack that failed to load never
+    /// arrives here: the shell warns and hands over `None`.
+    translation_pack: Option<Arc<TranslationPack>>,
     zones_rx: watch::Receiver<Vec<Zone>>,
     paused_rx: watch::Receiver<bool>,
     /// The shell's picker suspension (ticket 46): true while the Capture
@@ -617,6 +645,7 @@ impl Orchestrator {
             clock,
             config,
             glossary,
+            translation_pack: None,
             zones_rx,
             paused_rx,
             // Without the builder the loop parks on a private false channel:
@@ -636,6 +665,15 @@ impl Orchestrator {
     /// classic pipeline.
     pub fn with_fused(mut self, fused: Option<Arc<dyn FusedEngine>>) -> Self {
         self.fused = fused;
+        self
+    }
+
+    /// Hands the loop a Translation Pack (translation-packs ticket 02,
+    /// ADR-0009): from then on [`Self::pre_engine_translation`] also asks
+    /// the pack, on the classic path, the one-shot pass and the fused path
+    /// alike. `None` (the default) keeps the pre-pack pipeline.
+    pub fn with_translation_pack(mut self, pack: Option<Arc<TranslationPack>>) -> Self {
+        self.translation_pack = pack;
         self
     }
 
@@ -819,13 +857,14 @@ impl Orchestrator {
     /// because a one-shot is the "translate this long set of sentences"
     /// gesture — per-block requests translate each line in isolation
     /// (pronouns, register, and sentence flow cannot cross blocks) at N
-    /// times the request cost. Whole-block Glossary matches still pin
-    /// first (a pinned translation is the user's own Thai, never
-    /// rewritten, so it never rides a batch); the engine-bound blocks join
-    /// with newlines — block text is single-line, `merge_lines` joins its
-    /// lines with a space or a bare concat — and the reply splits back per
-    /// line, the engine contract's "Preserve line breaks" doing the
-    /// mapping, each block emitting its own pill at its own rect.
+    /// times the request cost. Whole-block Glossary matches and Translation
+    /// Pack lines still answer first (their Thai is the user's or the
+    /// pack's own, never rewritten, so it never rides a batch); the
+    /// engine-bound blocks join with newlines — block text is single-line,
+    /// `merge_lines` joins its lines with a space or a bare concat — and
+    /// the reply splits back per line, the engine contract's "Preserve
+    /// line breaks" doing the mapping, each block emitting its own pill at
+    /// its own rect.
     ///
     /// Two passes skip the join/split deliberately: a single eligible
     /// block is exactly the pre-69 path ([`Self::translate_and_emit`]),
@@ -895,26 +934,26 @@ impl Orchestrator {
             return;
         }
 
-        // Glossary first (a pinned translation never rides the batch), then
-        // the rest joins into the one request. The whole production — pins
-        // plus the batched call — is this window; a mismatch fallback's
-        // per-block re-requests add their own windows below, so
-        // `translate_ms` stays the true total.
+        // The Glossary pin, then a Translation Pack line — neither ever
+        // rides the batch — then the rest joins into the one request. The
+        // whole production — pre-engine answers plus the batched call — is
+        // this window; a mismatch fallback's per-block re-requests add
+        // their own windows below, so `translate_ms` stays the true total.
         let translate_started = self.clock.now_ms();
         let mut engine_blocks: Vec<(&TextBlock, String)> = Vec::new();
         for (block, text) in eligible {
-            match self.glossary.lookup(&text) {
-                Some(pinned) => {
+            match self.pre_engine_translation(&text) {
+                Some((thai, via)) => {
                     self.emit_translated(
                         region,
                         block,
-                        pinned,
-                        Via::Glossary,
+                        thai,
+                        via,
                         origin,
                         self.sampled_style(image, block),
                     );
                     timings.blocks_translated += 1;
-                    timings.trace(text, ReadDisposition::TranslatedGlossary);
+                    timings.trace(text, via.into());
                 }
                 None => engine_blocks.push((block, text)),
             }
@@ -1592,12 +1631,31 @@ impl Orchestrator {
         Some((one_line(text), one_line(&thai)))
     }
 
+    /// The translation a read already has BEFORE the engine — ADR-0009's
+    /// fixed priority, asked in one place by all three pre-engine sites
+    /// (the classic fire, the one-shot pass, the fused block): the Glossary
+    /// whole-block pin first, because it is the user's own Thai, then a
+    /// Translation Pack line (translation-packs ticket 02). `None` sends
+    /// the block to the engine. Neither answer is ever rewritten — no
+    /// Genderless scrub (ADR-0009: a pack line keeps its own gendered
+    /// wording), no batch — so each returns its own `Via`.
+    fn pre_engine_translation(&self, text: &str) -> Option<(String, Via)> {
+        if let Some(pinned) = self.glossary.lookup(text) {
+            return Some((pinned, Via::Glossary));
+        }
+        self.translation_pack
+            .as_ref()?
+            .lookup(text)
+            .map(|hit| (hit.thai.to_string(), Via::TranslationPack))
+    }
+
     /// Emits one fused read: the model's translation with the same output
-    /// rules as the engine path — a whole-block Glossary match pins the
-    /// displayed Thai (the model got every entry injected, but the pinned
-    /// value is the deterministic answer), and the Genderless scrub runs
-    /// belt-and-braces over the model's own text. Returns the shown Thai —
-    /// what Translation Context (ticket 44) records.
+    /// rules as the engine path — a Glossary whole-block match, or a
+    /// Translation Pack line for the model's own read text, replaces the
+    /// displayed Thai (the model got every Glossary entry injected, but
+    /// the pinned value is the deterministic answer), and the Genderless
+    /// scrub runs belt-and-braces over the model's own text. Returns the
+    /// shown Thai — what Translation Context (ticket 44) records.
     async fn emit_fused_block(
         &self,
         region: Region,
@@ -1606,8 +1664,8 @@ impl Orchestrator {
         origin: &EventOrigin,
         style: Option<SampledStyle>,
     ) -> String {
-        let (translation, via) = match self.glossary.lookup(&rect.text) {
-            Some(pinned) => (pinned, Via::Glossary),
+        let (translation, via) = match self.pre_engine_translation(&rect.text) {
+            Some((thai, via)) => (thai, via),
             None => {
                 let thai = if self.config.genderless {
                     crate::genderless::scrub(thai)
@@ -1621,16 +1679,16 @@ impl Orchestrator {
         translation
     }
 
-    /// Glossary short-circuit, engine translate, and the resulting event
-    /// for one block read. `rect` is region-relative; the emitted block
-    /// carries screen coordinates. Returns the shown Thai with the route
-    /// that produced it (`Via`) — the pair Translation Context (ticket 44)
-    /// records, plus the trace's translated-engine/glossary split (ticket
-    /// 48) — or `None` on engine failure, so the caller records no shown
-    /// text and the read is retried when the pixels change again. A failed
-    /// translation still counts as handled (the caller records the change)
-    /// so a dead engine is not hammered every tick. The whole
-    /// translation-production time (Glossary lookup, engine call, scrub)
+    /// The pre-engine answer (Glossary pin or Translation Pack line),
+    /// engine translate, and the resulting event for one block read. `rect`
+    /// is region-relative; the emitted block carries screen coordinates.
+    /// Returns the shown Thai with the route that produced it (`Via`) — the
+    /// pair Translation Context (ticket 44) records, plus the trace's route
+    /// (ticket 48) — or `None` on engine failure, so the caller records no
+    /// shown text and the read is retried when the pixels change again. A
+    /// failed translation still counts as handled (the caller records the
+    /// change) so a dead engine is not hammered every tick. The whole
+    /// translation-production time (pre-engine lookup, engine call, scrub)
     /// accumulates into the pass's translate stage (ticket 47), and
     /// entering here IS the stage running — the one place both the
     /// accumulator and the stage-ran flag (ticket 50) are set, so a pass
@@ -1649,8 +1707,8 @@ impl Orchestrator {
     ) -> Option<(String, Via)> {
         timings.translate_ran = true;
         let translate_started = self.clock.now_ms();
-        let translated = match self.glossary.lookup(text) {
-            Some(thai) => Ok((thai, Via::Glossary)),
+        let translated = match self.pre_engine_translation(text) {
+            Some((thai, via)) => Ok((thai, via)),
             None => {
                 // LLM guidance (ticket 11): the Glossary entries whose term
                 // occurs in this block ride in the prompt so in-sentence
@@ -1690,13 +1748,14 @@ impl Orchestrator {
                 answered
                     .map(|thai| {
                         // Genderless Mode (ticket 08): engine output is
-                        // scrubbed before display; the glossary path above
-                        // short-circuits past this — a pinned translation is
-                        // the user's own Thai, never rewritten. The prompt
-                        // instruction (above) is the LLM mechanism; this
-                        // rule-based scrub stays as the belt-and-braces
-                        // guarantee for every engine (it is a no-op on
-                        // already-genderless text).
+                        // scrubbed before display; the pre-engine answers
+                        // above short-circuit past this — a Glossary pin is
+                        // the user's own Thai and a pack line is shown as the
+                        // pack wrote it (ADR-0009), neither rewritten. The
+                        // prompt instruction (above) is the
+                        // LLM mechanism; this rule-based scrub stays as
+                        // the belt-and-braces guarantee for every engine
+                        // (it is a no-op on already-genderless text).
                         let thai = if self.config.genderless {
                             crate::genderless::scrub(&thai)
                         } else {

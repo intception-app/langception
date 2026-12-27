@@ -1,7 +1,8 @@
 //! Profiles (CONTEXT.md): a per-app configuration — which app it targets
 //! (by executable file name), the Source Language, the engine choice, a
-//! System Prompt Preset binding, the Capture Zones inside that app's
-//! window, an optional Glossary layer, and a Genderless Mode override.
+//! System Prompt Preset binding, an optional Translation Pack binding, the
+//! Capture Zones inside that app's window, an optional Glossary layer, and
+//! a Genderless Mode override.
 //!
 //! Activation is a shell concern (it needs the OS foreground window), but
 //! everything that decides what an active Profile *means* lives here and is
@@ -12,6 +13,7 @@
 
 use crate::glossary::Glossary;
 use crate::ports::{Region, SourceLanguage, Zone};
+use crate::translation_pack::PackSelection;
 use serde::{Deserialize, Serialize};
 
 /// The Genderless Mode setting for a Profile: [`GenderlessOverride::Inherit`]
@@ -61,6 +63,19 @@ pub struct Profile {
     /// `engine` above.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_preset: Option<String>,
+    /// The Profile's Translation Pack binding (translation-packs ticket 02,
+    /// ADR-0009): the folder id of a pack under `translation_packs/` beside
+    /// the config — `None` uses no pack, exactly today's behavior. The pack
+    /// is not checked here: a binding that is not on disk is reported when
+    /// the loop starts and translation continues without it, so a pack can
+    /// be added or removed while its binding stays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translation_pack: Option<String>,
+    /// Narrows the bound pack to one chapter — a `<chapter>.jsonl` file
+    /// stem. Meaningful only with `translation_pack`; a chapter without a
+    /// pack fails config validation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translation_chapter: Option<String>,
     /// The Profile's Glossary layer: merged over the global Glossary while
     /// the Profile is active, with the Profile's value winning on conflict —
     /// game-specific names ("Vertin" → "เวอร์ติน") live here.
@@ -144,6 +159,15 @@ impl Profile {
             GenderlessOverride::Off => false,
         }
     }
+
+    /// The Translation Pack the Profile binds to (translation-packs ticket
+    /// 02), or `None` when it binds none.
+    pub fn translation_pack_selection(&self) -> Option<PackSelection> {
+        self.translation_pack.as_ref().map(|pack| PackSelection {
+            pack: pack.clone(),
+            chapter: self.translation_chapter.clone(),
+        })
+    }
 }
 
 /// A window-relative zone's screen rectangle: intersected with `window`,
@@ -211,6 +235,7 @@ pub fn clamp_region_to_window(window: Region, region: Region) -> Option<Region> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::translation_pack::PackSelection;
 
     fn profile(id: &str, name: &str, exe: &str) -> Profile {
         Profile {
@@ -221,6 +246,8 @@ mod tests {
             engine: None,
             genderless: GenderlessOverride::Inherit,
             prompt_preset: None,
+            translation_pack: None,
+            translation_chapter: None,
             glossary: Glossary::default(),
             zones: Vec::new(),
         }
@@ -567,6 +594,68 @@ mod tests {
             toml::to_string(&bound).unwrap(),
             "prompt_preset = \"game\"\n",
             "the binding roundtrips as a hand-editable string"
+        );
+    }
+
+    // ---- Per-Profile Translation Pack binding (translation-packs ticket 02) ----
+
+    #[test]
+    fn pack_selection_is_none_unbound_and_names_the_pack_and_chapter_when_bound() {
+        let mut p = profile("p1", "Game", "game.exe");
+        assert_eq!(p.translation_pack_selection(), None, "unbound");
+        p.translation_chapter = Some("ch-14".into());
+        assert_eq!(p.translation_pack_selection(), None);
+        p.translation_pack = Some("reverse-1999".into());
+        assert_eq!(
+            p.translation_pack_selection(),
+            Some(PackSelection {
+                pack: "reverse-1999".into(),
+                chapter: Some("ch-14".into()),
+            })
+        );
+        p.translation_chapter = None;
+        assert_eq!(
+            p.translation_pack_selection(),
+            Some(PackSelection {
+                pack: "reverse-1999".into(),
+                chapter: None,
+            }),
+            "the whole pack"
+        );
+    }
+
+    #[test]
+    fn pack_binding_stores_nothing_unbound_and_roundtrips_bound() {
+        // The same storage rule as the engine and prompt_preset choices:
+        // no binding is the ABSENCE of both keys, so an existing profile's
+        // TOML is untouched by the fields' arrival.
+        #[derive(Debug, Serialize, Deserialize)]
+        struct Wrapper {
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            translation_pack: Option<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            translation_chapter: Option<String>,
+        }
+        assert_eq!(
+            toml::to_string(&Wrapper {
+                translation_pack: None,
+                translation_chapter: None,
+            })
+            .unwrap()
+            .trim(),
+            "",
+            "unbound must store no key"
+        );
+        let legacy: Wrapper = toml::from_str("").unwrap();
+        assert_eq!(legacy.translation_pack, None);
+        assert_eq!(legacy.translation_chapter, None);
+        let bound: Wrapper =
+            toml::from_str("translation_pack = \"reverse-1999\"\ntranslation_chapter = \"ch-14\"")
+                .unwrap();
+        assert_eq!(
+            toml::to_string(&bound).unwrap(),
+            "translation_pack = \"reverse-1999\"\ntranslation_chapter = \"ch-14\"\n",
+            "the binding roundtrips as hand-editable strings"
         );
     }
 }

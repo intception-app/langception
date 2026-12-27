@@ -22,6 +22,8 @@ use langception_core::ports::{
     TranslateError, Zone,
 };
 use langception_core::prompt::BuiltinPreset;
+use langception_core::translation_pack::{PackSelection, TranslationPack};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch, Mutex as AsyncMutex, Notify};
@@ -5017,6 +5019,10 @@ fn disposition_serde_spellings_match_the_ui_labels() {
             json!({"disposition": "translated_glossary"}),
         ),
         (
+            ReadDisposition::TranslatedPack,
+            json!({"disposition": "translated_pack"}),
+        ),
+        (
             ReadDisposition::TranslatedFused,
             json!({"disposition": "translated_fused"}),
         ),
@@ -5071,4 +5077,277 @@ async fn a_glossary_fire_traces_as_translated_glossary() {
     let (_, reads) = next_reads(&mut h.events).await;
     // The words are the trimmed read, the route is the glossary's.
     expect_read(&reads, "vertin", ReadDisposition::TranslatedGlossary);
+}
+
+// ---- Translation Pack (translation-packs ticket 02, ADR-0009) ----
+//
+// A pack line is shown from the pack before any engine call, below only
+// the Glossary whole-block pin; everything else reaches the engine exactly
+// as before. Packs are built through the public loader, from a temp folder
+// that is removed again: a pack is read whole into its index at load, so
+// nothing stays open.
+
+/// Distinguishes the pack folders of tests running in parallel.
+static PACK_FOLDERS: AtomicU32 = AtomicU32::new(0);
+
+/// A loaded pack holding `lines` — or `None` when `lines` is empty, the
+/// shape the shell hands over for "no pack".
+fn translation_pack(lines: &[(&str, &str)]) -> Option<Arc<TranslationPack>> {
+    let root = std::env::temp_dir().join(format!(
+        "langception-orchestrator-pack-{}-{}",
+        std::process::id(),
+        PACK_FOLDERS.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("game");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("pack.json"),
+        r#"{ "id": "game", "name": "Game", "target_lang": "th" }"#,
+    )
+    .unwrap();
+    let text: String = lines
+        .iter()
+        .map(|(en, th)| format!("{}\n", serde_json::json!({ "en": en, "th": th })))
+        .collect();
+    std::fs::write(dir.join("ch-1.jsonl"), text).unwrap();
+    let pack = TranslationPack::load(
+        &root,
+        &PackSelection {
+            pack: "game".into(),
+            chapter: None,
+        },
+    )
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+    Some(Arc::new(pack))
+}
+
+/// The line the pack tests keep in the pack: a real shape of dialogue.
+const PACK_LINE: &str = "Wow, wild to think the old castle is still intact in 1935.";
+const PACK_THAI: &str = "ว้าว ดีจังเลย ที่ปราสาทเก่ายังอยู่สมบูรณ์ในปี 1935";
+
+#[tokio::test]
+async fn a_pack_line_is_shown_from_the_pack_and_never_reaches_the_engine() {
+    let pack = translation_pack(&[(PACK_LINE, PACK_THAI)]);
+    let (mut h, mut orch) = harness().await;
+    orch = orch.with_translation_pack(pack);
+
+    // The capture differs in case and lacks the full stop: layout noise
+    // the pack's lookup absorbs.
+    let captured = "WOW, wild to think the old castle is still intact in 1935";
+    feed_tick(&h, 1, vec![block(0, 0, captured)]).await;
+    orch.tick().await;
+
+    assert!(
+        h.translate.calls().is_empty(),
+        "a pack hit must never reach the engine, calls were: {:?}",
+        h.translate.calls()
+    );
+    match next_event(&mut h.events).await {
+        LoopEvent::Translated {
+            translation, via, ..
+        } => {
+            assert_eq!(translation, PACK_THAI, "shown exactly as the pack wrote it");
+            assert_eq!(via, Via::TranslationPack);
+        }
+        other => panic!("expected Translated, got {other:?}"),
+    }
+    // The read trace names the route.
+    let (_, reads) = next_reads(&mut h.events).await;
+    expect_read(&reads, captured, ReadDisposition::TranslatedPack);
+
+    // And it still dedups: the same pixels next tick → no event, no
+    // engine call.
+    feed_unchanged(&h, 1, vec![block(0, 0, captured)]).await;
+    orch.tick().await;
+    assert!(h.translate.calls().is_empty());
+    assert_no_event(
+        &mut h.events,
+        "an unchanged pack block must not emit any event",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_glossary_pin_beats_the_pack_line_for_the_same_text() {
+    // ADR-0009's fixed priority: the Glossary whole-block pin is the
+    // user's own Thai, so it answers before any pack line does.
+    let pack = translation_pack(&[(PACK_LINE, PACK_THAI)]);
+    let mut glossary = Glossary::default();
+    glossary
+        .0
+        .insert(PACK_LINE.to_string(), "คำแปลที่ผู้ใช้ตั้งไว้".to_string());
+    let (mut h, mut orch) = harness_with(glossary, Duration::ZERO, false).await;
+    orch = orch.with_translation_pack(pack);
+
+    feed_tick(&h, 1, vec![block(0, 0, PACK_LINE)]).await;
+    orch.tick().await;
+
+    assert!(h.translate.calls().is_empty(), "no engine for a pinned block");
+    match next_event(&mut h.events).await {
+        LoopEvent::Translated {
+            translation, via, ..
+        } => {
+            assert_eq!(translation, "คำแปลที่ผู้ใช้ตั้งไว้", "the user's Thai wins");
+            assert_eq!(via, Via::Glossary);
+        }
+        other => panic!("expected Translated, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn text_in_neither_the_glossary_nor_the_pack_still_reaches_the_engine() {
+    let pack = translation_pack(&[(PACK_LINE, PACK_THAI)]);
+    let mut glossary = Glossary::default();
+    glossary.0.insert("VERTIN".to_string(), "เวอร์ติน".to_string());
+    let (mut h, mut orch) = harness_with(glossary, Duration::ZERO, false).await;
+    orch = orch.with_translation_pack(pack);
+
+    feed_tick(&h, 1, vec![block(0, 0, "Hello")]).await;
+    orch.tick().await;
+
+    assert_eq!(h.translate.calls(), ["Hello"], "the engine is asked");
+    match next_event(&mut h.events).await {
+        LoopEvent::Translated {
+            translation, via, ..
+        } => {
+            assert_eq!(translation, "[TH] Hello");
+            assert_eq!(via, Via::Engine);
+        }
+        other => panic!("expected Translated, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_pack_line_keeps_its_own_gendered_wording() {
+    // ADR-0009: a pack line skips the engine and keeps the pack's wording
+    // whatever Genderless Mode says — like a Glossary pin, unlike engine
+    // output, which the same loop scrubs.
+    let pack = translation_pack(&[("I will go first.", "ฉันจะไปก่อนนะครับ")]);
+    let (mut h, mut orch) = harness_genderless().await;
+    orch = orch.with_translation_pack(pack);
+
+    feed_tick(&h, 1, vec![block(0, 0, "I will go first.")]).await;
+    orch.tick().await;
+
+    assert!(h.translate.calls().is_empty(), "the engine is never called");
+    match next_event(&mut h.events).await {
+        LoopEvent::Translated {
+            translation, via, ..
+        } => {
+            assert_eq!(translation, "ฉันจะไปก่อนนะครับ", "not scrubbed");
+            assert_eq!(via, Via::TranslationPack);
+        }
+        other => panic!("expected Translated, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_one_shot_pack_line_never_rides_the_batch() {
+    // The one-shot pass: the pack line is shown without the engine and
+    // without joining the batch, traced by its own route; the other block
+    // goes alone through the engine.
+    let pack = translation_pack(&[("Start", "เริ่ม")]);
+    let (mut h, orch) = harness().await;
+    let orch = orch.with_translation_pack(pack);
+    let lines = vec![block(0, 0, "Start"), block(0, 200, "Bye")];
+    h.images.send(frame_for(&lines)).await.unwrap();
+    h.ocr_results.send(Ok(lines)).await.unwrap();
+
+    orch.capture_once(REGION).await;
+
+    assert_eq!(h.translate.calls(), ["Bye"], "the pack line skips the engine");
+    match next_event(&mut h.events).await {
+        LoopEvent::Translated {
+            translation, via, ..
+        } => {
+            assert_eq!(translation, "เริ่ม");
+            assert_eq!(via, Via::TranslationPack);
+        }
+        other => panic!("expected the pack Translated first, got {other:?}"),
+    }
+    match next_event(&mut h.events).await {
+        LoopEvent::Translated {
+            translation, via, ..
+        } => {
+            assert_eq!(translation, "[TH] Bye");
+            assert_eq!(via, Via::Engine);
+        }
+        other => panic!("expected the engine Translated second, got {other:?}"),
+    }
+    let (_, reads) = next_reads(&mut h.events).await;
+    expect_read(&reads, "Start", ReadDisposition::TranslatedPack);
+    expect_read(&reads, "Bye", ReadDisposition::TranslatedEngine);
+}
+
+#[tokio::test]
+async fn a_fused_answer_yields_to_a_pack_line() {
+    // The fused path consults the pack on the model's own read text: the
+    // pack's Thai is shown instead of the model's answer, marked as the
+    // pack's. The read itself was fused, so the trace keeps saying so —
+    // exactly as it does for a Glossary pin on a fused answer.
+    let pack = translation_pack(&[("Start", "เริ่มเกม")]);
+    let (mut h, mut orch) =
+        harness_with_fused(Glossary::default(), Duration::ZERO, false).await;
+    orch = orch.with_translation_pack(pack);
+
+    feed_fused(
+        &h,
+        &frame_for(&[block(0, 0, "Start")]),
+        Ok(vec![fused_block(0, 0, "Start", "โมเดลตอบ")]),
+    )
+    .await;
+    orch.tick().await;
+
+    assert!(h.translate.calls().is_empty(), "the translate engine stays idle");
+    match next_event(&mut h.events).await {
+        LoopEvent::Translated {
+            translation, via, ..
+        } => {
+            assert_eq!(translation, "เริ่มเกม", "the pack's Thai, not the model's");
+            assert_eq!(via, Via::TranslationPack);
+        }
+        other => panic!("expected Translated, got {other:?}"),
+    }
+    let (_, reads) = next_reads(&mut h.events).await;
+    expect_read(&reads, "Start", ReadDisposition::TranslatedFused);
+}
+
+#[tokio::test]
+async fn a_pack_line_display_records_too() {
+    // A pack line never calls the engine, but it IS a shown translation —
+    // Translation Context records it like any other emission, so the next
+    // engine-translated block chains off it.
+    let pack = translation_pack(&[("Lilya.", "ลิลย่า.")]);
+    let (mut h, mut orch) = harness().await;
+    orch = orch.with_translation_pack(pack);
+    h.context_tx.send(2).unwrap();
+
+    feed_tick(&h, 1, vec![block(0, 0, "Lilya.")]).await;
+    orch.tick().await;
+    let _ = next_event(&mut h.events).await; // Translated
+
+    feed_tick(&h, 1, vec![block(0, 0, "Other")]).await;
+    orch.tick().await;
+    let _ = next_event(&mut h.events).await;
+    assert_eq!(
+        h.translate.guided_calls()[0].recent_translations,
+        vec![("Lilya.".to_string(), "ลิลย่า.".to_string())],
+        "the pack display must ride as context for the next block"
+    );
+}
+
+#[test]
+fn a_pack_hit_serializes_with_its_own_route_names() {
+    // The Results Window and the debug window switch on these exact
+    // strings (ui/debug.js readReason/countKey).
+    assert_eq!(
+        serde_json::to_value(Via::TranslationPack).unwrap(),
+        "translation_pack"
+    );
+    assert_eq!(
+        serde_json::to_value(ReadDisposition::TranslatedPack).unwrap(),
+        serde_json::json!({"disposition": "translated_pack"})
+    );
 }

@@ -1170,6 +1170,16 @@ impl AppConfig {
                     )));
                 }
             }
+            // The pack itself is deliberately NOT checked against disk
+            // (translation-packs ticket 02): a pack that is missing is the
+            // loop start's to report, and translation goes on without it
+            // (ADR-0009).
+            if profile.translation_chapter.is_some() && profile.translation_pack.is_none() {
+                return Err(ConfigError::Validation(format!(
+                    "profile \"{name}\" sets translation_chapter without translation_pack — \
+                     bind a pack first, or remove the chapter"
+                )));
+            }
             let mut zone_ids = HashSet::new();
             let mut zone_names = HashSet::new();
             for zone in &profile.zones {
@@ -1496,7 +1506,16 @@ screen_reading = ""
 # engine; prompt_preset: a System Prompt Preset's name — a built-in's
 # ("general" | "game" | "novel" | "manga") or one under [[prompt_presets]]
 # — used for this app's prompts while it is active, or omit to inherit the
-# global selection.
+# global selection; translation_pack: a Translation Pack's folder id — a
+# folder under translation_packs/ beside this file that holds this game's
+# pre-translated dialogue lines. While the app is active, a line that
+# matches a pack line is shown from the pack instead of the Translate
+# Engine, and the pack's own Glossary supplies names your Glossary has no
+# entry for; translation_chapter: one chapter of that pack (a
+# <chapter>.jsonl file name without the extension) to narrow the lookup —
+# it needs translation_pack. A pack that is missing, unreadable, or built
+# for another Source Language is reported in the status warnings when
+# translation starts, and translation goes on without it.
 # [[profiles]]
 # id = "p1700000000000000000"
 # name = "Reverse: 1999"
@@ -1532,6 +1551,7 @@ screen_reading = ""
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::translation_pack::PackSelection;
 
     fn template_with_zone() -> String {
         AppConfig::DEFAULT_TEMPLATE
@@ -2682,6 +2702,108 @@ language = "en"
                 .unwrap_or_else(|e| panic!("{code} should be accepted: {e}"));
             assert_eq!(config.profiles[0].prompt_preset.as_deref(), Some(code));
         }
+    }
+
+    // ---- Per-Profile Translation Pack binding (translation-packs ticket 02) ----
+
+    #[test]
+    fn profile_without_a_pack_binding_reads_none_and_stores_nothing() {
+        // The template's profile has no `translation_pack` key, and a
+        // pre-ticket config's profiles (no key at all) read the same: no
+        // pack is selected, and a re-save adds no key.
+        let config = AppConfig::from_toml_str(&template_with_profile()).unwrap();
+        let profile = &config.profiles[0];
+        assert_eq!(profile.translation_pack, None);
+        assert_eq!(profile.translation_chapter, None);
+        assert_eq!(profile.translation_pack_selection(), None);
+        let saved = config.to_toml_string().unwrap();
+        assert!(
+            !saved.contains("translation_pack"),
+            "an unbound profile must store no key: {saved}"
+        );
+        assert!(
+            !saved.contains("translation_chapter"),
+            "an unbound profile must store no key: {saved}"
+        );
+    }
+
+    #[test]
+    fn profile_pack_binding_roundtrips_through_toml() {
+        // A whole pack...
+        let whole = template_with_profile().replace(
+            "genderless = \"inherit\"",
+            "genderless = \"inherit\"\ntranslation_pack = \"reverse-1999\"",
+        );
+        let config = AppConfig::from_toml_str(&whole).unwrap();
+        let profile = &config.profiles[0];
+        assert_eq!(profile.translation_pack.as_deref(), Some("reverse-1999"));
+        assert_eq!(profile.translation_chapter, None);
+        assert_eq!(
+            profile.translation_pack_selection(),
+            Some(PackSelection {
+                pack: "reverse-1999".to_string(),
+                chapter: None,
+            })
+        );
+
+        // ...and one narrowed to a chapter, both surviving a reparse exactly.
+        let narrowed = whole.replace(
+            "translation_pack = \"reverse-1999\"",
+            "translation_pack = \"reverse-1999\"\ntranslation_chapter = \"ch-14\"",
+        );
+        let config = AppConfig::from_toml_str(&narrowed).unwrap();
+        assert_eq!(
+            config.profiles[0].translation_pack_selection(),
+            Some(PackSelection {
+                pack: "reverse-1999".to_string(),
+                chapter: Some("ch-14".to_string()),
+            })
+        );
+        let reparsed = AppConfig::from_toml_str(&config.to_toml_string().unwrap()).unwrap();
+        assert_eq!(config, reparsed);
+    }
+
+    #[test]
+    fn profile_chapter_without_a_pack_is_rejected_naming_the_profile() {
+        let text = template_with_profile().replace(
+            "genderless = \"inherit\"",
+            "genderless = \"inherit\"\ntranslation_chapter = \"ch-14\"",
+        );
+        let err = AppConfig::from_toml_str(&text).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("profile \"Reverse: 1999\""),
+            "names the profile: {message}"
+        );
+        assert!(
+            message.contains("translation_chapter"),
+            "names the key: {message}"
+        );
+        assert!(
+            message.contains("translation_pack"),
+            "names the key it needs: {message}"
+        );
+    }
+
+    #[test]
+    fn the_template_documents_the_pack_keys_without_adding_them() {
+        let template = AppConfig::DEFAULT_TEMPLATE;
+        assert!(
+            template.contains("translation_pack:"),
+            "the template explains the pack key"
+        );
+        assert!(
+            template.contains("translation_chapter:"),
+            "the template explains the chapter key"
+        );
+        assert!(
+            !template.contains("translation_pack ="),
+            "the template's profile must stay free of a live pack key"
+        );
+        assert!(
+            !template.contains("translation_chapter ="),
+            "the template's profile must stay free of a live chapter key"
+        );
     }
 
     // ---- Global engine choice + engine keys (ticket 09) ----

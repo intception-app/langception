@@ -2251,7 +2251,10 @@ async function loadPackCatalog() {
     const dto = await invoke("get_translation_pack_catalog");
     // A download that answered while this read was out replaced the rows with
     // the later disk. This answer is the older one, so it lands nowhere.
-    if (revision === catalogRevision) setPackCatalog(dto);
+    if (revision === catalogRevision) {
+      catalogFailures.clear();
+      setPackCatalog(dto);
+    }
   } catch (e) {
     // The shell reports an unreadable catalog inside the answer. A rejection
     // is the command itself, shown the same way over the rows already listed.

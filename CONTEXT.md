@@ -115,12 +115,16 @@ A translation-loop setting that appends the most recent successful translations 
 _Avoid_: history, memory, cache
 
 **Translation Pack**:
-A folder of pre-translated screen lines for one game, built outside the app. A Profile can bind to one pack and to one chapter of it. A captured block whose text matches a pack line, after normalization, is shown from the pack before any Translate Engine call. A block that matches nothing goes to the engine as usual.
+A folder of pre-translated screen lines for one game, built outside the app. A player installs one from the Pack Catalog or copies the folder in by hand. A Profile can bind to one pack and to one chapter of it. A captured block whose text matches a pack line, after normalization, is shown from the pack before any Translate Engine call. A block that matches nothing goes to the engine as usual.
 _Avoid_: translation memory, script database, pre-translation file, dialog pack
 
 **Pack Glossary**:
 The Glossary shipped inside a Translation Pack. It sits under the app's own Glossary, so a global or Profile entry wins on conflict. Engine-translated lines use it for names the user has no entry for.
 _Avoid_: pack names, name table, pack dictionary
+
+**Pack Catalog**:
+The list of Translation Packs that the repository publishes. The Translation Packs tab in Settings reads it. An entry names one pack, its version, its zip, and a size and hash for every file in the zip. A player downloads, updates, or re-downloads a pack from the tab. The catalog changes without an app release.
+_Avoid_: pack index, pack store, pack registry, pack marketplace
 
 ### App
 

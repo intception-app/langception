@@ -1,6 +1,6 @@
 ---
 name: build-translation-pack
-description: Build a Langception Translation Pack, the pre-translated EN to TH dialogue lines the app looks up by OCR text, for one game. Pulls the transcript from its source, cleans it, locks the pack Glossary and cast, translates in story order, and writes pack.json + glossary.json + one JSONL per chapter that passes scripts/validate_pack.mjs. Use whenever the user asks to dig out, extract, scrape, pre-translate or rebuild game dialog for Langception, add a chapter or a game to an existing pack, even when they do not say "pack".
+description: Build a Langception Translation Pack, the pre-translated EN to TH dialogue lines the app looks up by OCR text, for one game. Pulls the transcript from its source, cleans it, locks the pack Glossary and cast, translates in story order, and writes pack.json + glossary.json + one JSONL per chapter that passes scripts/validate_pack.mjs. Publishes a finished pack to the repo's catalog with scripts/publish_pack.mjs. Use whenever the user asks to dig out, extract, scrape, pre-translate or rebuild game dialog for Langception, add a chapter or a game to an existing pack, or publish one, even when they do not say "pack".
 ---
 
 # Build a translation pack
@@ -145,6 +145,8 @@ Commit and push with the two git commands the script prints. A player's app sees
 ## Adding a chapter to an existing pack
 
 Read the pack's `glossary.json`, `cast` and `pack.json` first and reuse all three. Add one `<chapter>.jsonl`, one entry under `chapters`, and any new terms to `glossary.json`. Never rewrite the other chapter files.
+
+Raise `version` in `pack.json`. A pack already in the catalog then publishes with step 7.
 
 ## Source recipe: UTTU wiki (Reverse: 1999)
 

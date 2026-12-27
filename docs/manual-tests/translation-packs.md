@@ -1,15 +1,26 @@
-# Manual smoke checklist — Translation Packs (tickets 01 to 03 and 05)
+# Manual smoke checklist — Translation Packs (tickets 01 to 03 and 05, and the pack catalog)
 
-The lookup rules, the config validation, the Glossary composition, and the Profile editor are covered by offline tests (`cargo test`, plus the scripted browser harness recipe `profiles-translation-pack.md` under `.zcode/skills/verify-langception/features/`). This checklist covers what only a real Windows session can show: a pack loading when the loop starts, a pack line replacing the overlay's translation, and the warning a user sees when a bound pack cannot load. Run once on a real machine.
+The lookup rules, the config validation, the Glossary composition, the Profile editor, and the pack catalog's parse and install are covered by offline tests (`cargo test`, plus the scripted browser harness recipes under `.zcode/skills/verify-langception/features/`). This checklist covers what only a real Windows session can show: a pack loading when the loop starts, a pack line replacing the overlay's translation, the warning a user sees when a bound pack cannot load, and a pack arriving from the catalog over the real network. Run once on a real machine.
 
 ## Setup
 
 1. Build and run the app from the repo root with `cargo tauri dev`, or install a build that includes the feature.
-2. Copy a pack into the app's packs folder. The folder is `translation_packs` beside `config.toml`, normally `%APPDATA%\langception\translation_packs\`. On the Profiles tab, **Open packs folder** reveals it.
+2. Copy a pack into the app's packs folder. The folder is `translation_packs` beside `config.toml`, normally `%APPDATA%\langception\translation_packs\`. On the Profiles tab, **Open packs folder** reveals it. The section "Downloading from the catalog" below starts from an empty folder instead.
 3. Prepare a window that shows one line of the pack in plain English, in a large font. A text editor works. Keep the window's executable name at hand.
 4. In Settings → Profiles, create a Profile for that executable, or use an existing one.
 
 ## Checklist
+
+### Downloading from the catalog
+
+- [ ] **The tab lists the catalog**: start the app with an empty packs folder. Open Settings → Translation Packs. Every published pack lists with its name, version, and size, and its pill says "Not installed".
+- [ ] **Download**: click **Download** on a pack. The row shows "Downloading…" with a bar, then the pill "Installed". `translation_packs/<id>/` holds the pack's files. No file whose name starts with `.langception-` remains beside `translation_packs`. The app log has a line that says `translation pack download finished`.
+- [ ] **The downloaded pack works**: on the Profiles tab, the pack select offers the pack. Bind it to a Profile and start the loop. The app log's `[loop] started` line contains `pack=<id> lines=<n>`.
+- [ ] **Update**: edit one line of the downloaded `glossary.json` and save. Click the **↻** button on the Translation Packs tab. The pill says "Update available". Click **Update**. The pill says "Installed", and the edit is gone.
+- [ ] **Re-download**: click **Re-download** on an installed pack. The row downloads and ends on "Installed".
+- [ ] **Offline**: disconnect the network and click **↻**. The tab says the pack list could not be read, and it still lists the packs on the device. Click **Download** on a pack. The row shows the error with a **Retry** button.
+- [ ] **A pack copied by hand**: copy a pack folder into `translation_packs` and click **↻**. The pack lists with the pill "On this device" and no button.
+- [ ] **Close during a download**: click **Download** and close Settings into the tray at once. Reopen Settings → Translation Packs. The row shows the finished state.
 
 ### Choosing a pack on a Profile
 

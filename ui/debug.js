@@ -346,6 +346,8 @@ function readReason(read) {
       return t("debug.reason.translated_engine_cached");
     case "translated_glossary":
       return t("debug.reason.translated_glossary");
+    case "translated_pack":
+      return t("debug.reason.translated_pack");
     case "translated_fused":
       return t("debug.reason.translated_fused");
     case "translated_cached":

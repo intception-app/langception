@@ -65,12 +65,22 @@ for (const tab of document.querySelectorAll(".tab")) {
     }
     // The Profiles tab scans the running apps the first time it is opened
     // (its app picker only offers apps that actually have a window), and
-    // loads the preset list its System Prompt Preset selector offers.
+    // loads the preset list its System Prompt Preset selector offers —
+    // and the Translation Pack list its pack and chapter selectors offer.
     if (tab.dataset.tab === "profiles") {
       if (!runningAppsLoaded) loadRunningApps(false);
       if (!profilePresetsLoaded) {
         profilePresetsLoaded = true;
         loadPromptPresets().then(renderProfilePresetOptions).catch((e) => toast(String(e), "error"));
+      }
+      if (!translationPacksLoaded) {
+        translationPacksLoaded = true;
+        loadTranslationPacks()
+          .then(() => {
+            renderProfilePackOptions();
+            renderProfileChapterOptions();
+          })
+          .catch((e) => toast(String(e), "error"));
       }
     }
     // The Engines tab loads the engine settings the first time it is opened
@@ -1432,6 +1442,8 @@ const profileLanguage = document.getElementById("profile-language");
 const profileEngine = document.getElementById("profile-engine");
 const profileGenderless = document.getElementById("profile-genderless");
 const profilePreset = document.getElementById("profile-preset");
+const profileTranslationPack = document.getElementById("profile-translation-pack");
+const profileTranslationChapter = document.getElementById("profile-translation-chapter");
 const profileGlossaryList = document.getElementById("profile-glossary-list");
 const profileGlossaryEmpty = document.getElementById("profile-glossary-empty");
 const profileGlossaryNewTerm = document.getElementById("profile-glossary-new-term");
@@ -1444,7 +1456,9 @@ let selectedProfileId = null;
 let populatedProfileId = null; // the id the editor inputs were last filled from
 let runningApps = [];
 let runningAppsLoaded = false;
+let translationPacks = [];
 let profilePresetsLoaded = false; // the preset list the binding selector offers
+let translationPacksLoaded = false; // the pack list the binding selectors offer
 let deleteArmedTimer = null;
 
 async function loadRunningApps(force = false) {
@@ -1457,6 +1471,14 @@ async function loadRunningApps(force = false) {
     runningApps = [];
   }
   renderExeOptions();
+}
+
+// The pack list the Translation Pack binding selectors offer
+// (translation-packs ticket 03). A null or non-array answer is an empty
+// list, so the page degrades to "no packs found" instead of throwing.
+async function loadTranslationPacks() {
+  const packs = await invoke("list_translation_packs");
+  translationPacks = Array.isArray(packs) ? packs : [];
 }
 
 function renderExeOptions() {
@@ -1533,6 +1555,105 @@ function renderProfilePresetOptions() {
   }
 }
 
+// The Translation Pack binding selector's options (translation-packs
+// ticket 03): None plus every pack found under the packs folder — a broken
+// pack included, its error as the option's tooltip. The selected profile's
+// stored pack is always one of the options, "(not found)" when its folder
+// is gone, so saving an unrelated change never silently clears the binding.
+// Rebuilt only when the option set changed — or the UI language did, since
+// the None and not-found texts are baked in at render — so a refresh never
+// slams shut a dropdown the user has open (same rule as the preset select).
+function renderProfilePackOptions() {
+  const selected = profiles.find((p) => p.id === selectedProfileId);
+  const stored = selected?.translationPack || "";
+  const missing = stored && !translationPacks.some((p) => p.id === stored) ? stored : "";
+  const signature = `${window.I18n.language()}\u0000${missing}\u0000${translationPacks
+    .map((p) => `${p.id}\u0001${p.name}\u0001${p.error ?? ""}`)
+    .join("\u0000")}`;
+  if (profileTranslationPack.dataset.sig !== signature) {
+    const before = profileTranslationPack.value;
+    profileTranslationPack.dataset.sig = signature;
+    const none = document.createElement("option");
+    none.value = "";
+    none.textContent = t("settings.profiles.pack.none");
+    profileTranslationPack.replaceChildren(none);
+    for (const pack of translationPacks) {
+      const option = document.createElement("option");
+      option.value = pack.id;
+      option.textContent = pack.name;
+      if (pack.error) option.title = pack.error;
+      profileTranslationPack.append(option);
+    }
+    if (missing) {
+      const option = document.createElement("option");
+      option.value = missing;
+      option.textContent = t("settings.profiles.not_found", { name: missing });
+      profileTranslationPack.append(option);
+    }
+    // Rebuilding resets the selection: put a still-existing choice back
+    // (an unsaved user pick survives the redraw).
+    profileTranslationPack.value = [...profileTranslationPack.options].some((o) => o.value === before)
+      ? before
+      : "";
+  }
+  // Follow the stored binding while the field is clean — a user-chosen
+  // value stays dirty across the redraw (same rule as the preset select).
+  if (!fieldsDirty([profileTranslationPack])) {
+    profileTranslationPack.value = stored;
+    snapshotFields([profileTranslationPack]);
+  }
+}
+
+// The chapter selector's options. Disabled with no pack, since a chapter
+// without a pack is what config validation rejects — and then "all
+// chapters" is the only option, which is the reset. The stored chapter
+// gets the same not-found option as the pack, under its own stored pack
+// only: beneath another pack it is nobody's chapter.
+function renderProfileChapterOptions() {
+  const chosen = profileTranslationPack.value;
+  const chapters = translationPacks.find((p) => p.id === chosen)?.chapters ?? [];
+  const selected = profiles.find((p) => p.id === selectedProfileId);
+  const stored =
+    chosen && chosen === selected?.translationPack ? selected.translationChapter || "" : "";
+  const missing = stored && !chapters.some((c) => c.id === stored) ? stored : "";
+  const signature = `${window.I18n.language()}\u0000${chosen}\u0000${missing}\u0000${chapters
+    .map((c) => `${c.id}\u0001${c.title}`)
+    .join("\u0001")}`;
+  if (profileTranslationChapter.dataset.sig !== signature) {
+    const before = profileTranslationChapter.value;
+    profileTranslationChapter.dataset.sig = signature;
+    const all = document.createElement("option");
+    all.value = "";
+    all.textContent = t("settings.profiles.chapter.all");
+    profileTranslationChapter.replaceChildren(all);
+    for (const chapter of chapters) {
+      const option = document.createElement("option");
+      option.value = chapter.id;
+      // The listing gives a chapter without a title its id as the title:
+      // show that once, not as "id · id".
+      option.textContent =
+        chapter.title === chapter.id ? chapter.id : `${chapter.id} · ${chapter.title}`;
+      profileTranslationChapter.append(option);
+    }
+    if (missing) {
+      const option = document.createElement("option");
+      option.value = missing;
+      option.textContent = t("settings.profiles.not_found", { name: missing });
+      profileTranslationChapter.append(option);
+    }
+    profileTranslationChapter.value = [...profileTranslationChapter.options].some(
+      (o) => o.value === before,
+    )
+      ? before
+      : "";
+  }
+  profileTranslationChapter.disabled = !chosen;
+  if (!fieldsDirty([profileTranslationChapter])) {
+    profileTranslationChapter.value = stored;
+    snapshotFields([profileTranslationChapter]);
+  }
+}
+
 function renderProfiles(status) {
   profiles = status.profiles || [];
   if (selectedProfileId && !profiles.some((p) => p.id === selectedProfileId)) {
@@ -1576,6 +1697,8 @@ function renderProfiles(status) {
   profileActiveChip.classList.toggle("hidden", !selected?.active);
   renderProfileZones(selected);
   renderProfilePresetOptions();
+  renderProfilePackOptions();
+  renderProfileChapterOptions();
   // Editor inputs only refill when the selection changes (or on explicit
   // save/create) — a status event must never clobber in-progress edits.
   if (selected && populatedProfileId !== selected.id) populateEditor(selected);
@@ -1598,6 +1721,12 @@ function populateEditor(profile) {
   profileGenderless.value = profile.genderless || "inherit";
   renderProfilePresetOptions();
   profilePreset.value = profile.promptPreset || "";
+  // The chapter options follow the pack select's current value, so the
+  // pack is listed and set first, the chapter listed and set after it.
+  renderProfilePackOptions();
+  profileTranslationPack.value = profile.translationPack || "";
+  renderProfileChapterOptions();
+  profileTranslationChapter.value = profile.translationChapter || "";
   // Ticket 39: the freshly filled editor is the dirty baseline for this
   // profile — switching selection discards the previous edits (as it always
   // did), and the footer must follow.
@@ -1626,6 +1755,15 @@ profileName.addEventListener("input", () => {
   profileName.dataset.drafted = "1";
 });
 
+// Changing the pack swaps the chapter list, and the old chapter belongs to
+// the old pack: reset to all chapters. The stored chapter stays in the
+// snapshot, so the footer keeps showing the edit until it is saved or
+// discarded.
+profileTranslationPack.addEventListener("change", () => {
+  profileTranslationChapter.value = "";
+  renderProfileChapterOptions();
+});
+
 function uniqueProfileName(base) {
   const trimmed = (base || "").trim().slice(0, 40) || t("settings.profiles.default_name");
   let name = trimmed;
@@ -1651,6 +1789,8 @@ profileNewBtn.addEventListener("click", async () => {
         engine: null,
         genderless: "inherit",
         promptPreset: null,
+        translationPack: null,
+        translationChapter: null,
       },
     });
     selectedProfileId = id;
@@ -1693,6 +1833,20 @@ function disarmDelete() {
 
 document.getElementById("profile-exe-refresh").addEventListener("click", () => loadRunningApps(true));
 
+// The packs folder is where a pack built outside the app is dropped in
+// (translation-packs ticket 03). The list reloads once Explorer has been
+// asked to open it, so a pack added since the tab was opened is listed.
+document.getElementById("profile-packs-folder").addEventListener("click", async () => {
+  try {
+    await invoke("open_translation_packs_folder");
+    await loadTranslationPacks();
+    renderProfilePackOptions();
+    renderProfileChapterOptions();
+  } catch (e) {
+    toast(String(e), "error");
+  }
+});
+
 // Ticket 39: the per-tab button's handler, extracted so the sticky footer's
 // Save-all can call it — same validation, same toasts; the boolean just
 // tells the footer whether the save went through.
@@ -1708,6 +1862,12 @@ async function saveProfile() {
         engine: profileEngine.value || null,
         genderless: profileGenderless.value,
         promptPreset: profilePreset.value || null,
+        translationPack: profileTranslationPack.value || null,
+        // A chapter needs a pack (config validation's rule), so with none
+        // chosen the payload says so rather than trusting the control.
+        translationChapter: profileTranslationPack.value
+          ? profileTranslationChapter.value || null
+          : null,
       },
     });
     toast(t("settings.profiles.saved"));
@@ -2309,6 +2469,8 @@ const TRACKED_PROFILE = [
   profileEngine,
   profileGenderless,
   profilePreset,
+  profileTranslationPack,
+  profileTranslationChapter,
 ];
 const TRACKED_HOTKEYS = [
   hotkeyInputs.toggle,
@@ -2348,21 +2510,28 @@ function snapshotFields(fields) {
 // fields back to the snapshot so the form never keeps showing values the
 // config refused (the toast explains why; the snap-back makes the
 // rejection unmistakable). The snapshot stores each field's string, which
-// is enough for plain inputs, selects and checkboxes; the LM Studio model
-// dropdown is the one exception needing a rebuild — assigning a value
-// with no matching option silently no-ops, so its options are rebuilt
-// around the saved model first (renderLmStudioModels([], saved), the
-// load-time precedent). Other dynamic-options selects stay restorable by
-// plain assignment because their renderers never leave the value
-// optionless. Callers add the derived-UI refreshes their fields drive —
-// the footer at minimum, since programmatic writes fire no input/change
-// events.
+// is enough for plain inputs, selects and checkboxes; two dropdowns need a
+// rebuild first — assigning a value with no matching option silently
+// no-ops. The LM Studio model's options are rebuilt around the saved
+// model (renderLmStudioModels([], saved), the load-time precedent), and
+// the profile chapter dropdown's around the pack already put back
+// (TRACKED_PROFILE lists the pack first). Other dynamic-options selects
+// stay restorable by plain assignment because their renderers never leave
+// the value optionless. Callers add the derived-UI refreshes their fields
+// drive — the footer at minimum, since programmatic writes fire no
+// input/change events.
 function restoreFields(fields) {
   for (const el of fields) {
     const saved = savedSnapshot.get(el);
     if (saved === undefined) continue;
     if (el === enginesLmStudioModel) {
       renderLmStudioModels([], saved);
+    } else if (el === profileTranslationChapter) {
+      // The renderer rebuilds the options but follows the stored binding
+      // only while the field is clean — and a field being restored never
+      // is — so the saved chapter goes back explicitly.
+      renderProfileChapterOptions();
+      el.value = saved;
     } else if (el.type === "checkbox") {
       el.checked = saved === "true";
     } else {

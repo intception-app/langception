@@ -19,6 +19,7 @@ Langception อ่านข้อความบนหน้าจอของ�
 - **Upgradeable engines** — รองรับ Azure AI Translator, Gemini API, Endpoint ใดๆ ที่รองรับมาตรฐาน OpenAI-compatible และ LM Studio สำหรับการแปลแบบ Local ที่เป็นส่วนตัว 100%
 - **Two reading modes** — โหมด **Classic** (ใช้ Windows OCR อ่านข้อความแล้วส่งแปลทีละบล็อก) หรือโหมด **Fused** (ใช้ Vision-LLM อ่านและแปลทุก Text Block ในเฟรมเดียวจบ)
 - **Glossary** — ปักหมุดคำแปลภาษาไทยที่ต้องการแบบเป๊ะๆ หากตรงกับทั้งบล็อกระบบจะดึงคำแปลมาใช้ทันทีโดยไม่ผ่าน Engine แต่หากเป็นคำในประโยคจะถูกแทรกเข้าไปใน Prompt ของ LLM รองรับการ Import/Export เป็นไฟล์ JSON
+- **Translation Pack** — สร้างคำแปลของบทสนทนาในเกมไว้ล่วงหน้าเป็นไฟล์ แล้วผูกกับ Profile เมื่อ OCR อ่านได้บรรทัดที่ตรงกับที่แปลไว้ โปรแกรมจะแสดงคำแปลนั้นทันทีโดยไม่เรียก Engine ส่วนบรรทัดที่ไม่มีใน Translation Pack จะแปลด้วย Engine ตามปกติ และเลือกใช้เฉพาะ Chapter ที่กำลังเล่นได้
 - **Genderless Mode** — ตัดคำลงท้ายและสรรพนามที่ระบุเพศในภาษาไทย (เช่น ครับ/ค่ะ, ผม/ฉัน) ออกจากผลลัพธ์ โดยสั่งผ่าน Prompt สำหรับ LLM และใช้ระบบคัดกรองตามกฎ (Rule-based scrubber) สำหรับ Engine อื่นๆ สามารถเปิด/ปิดเป็นค่าหลัก หรือตั้งค่าแยกตาม Profile ได้
 - **Adjust Mode** (`Alt+Shift+A`) — เปลี่ยน Zone และ Overlay ให้ลากย้ายและปรับขนาดได้ (ปิดโหมดคลิกทะลุชั่วคราว) เพื่อจัดตำแหน่งแบบเรียลไทม์ รวมถึงคลิกที่บล็อกในโหมด Full-screen เพื่อตั้งเป็น Excluded Blocks ได้
 - **One-shot Capture** (`Alt+Shift+Q`) — ลากครอบพื้นที่ใดก็ได้บนหน้าจอเพื่อแปลแบบครั้งเดียวโดยไม่ต้องสร้าง Zone
@@ -124,6 +125,7 @@ OCR Engine เริ่มต้นคือ **Windows OCR** (`Windows.Media.Ocr
 - **Excluded Blocks** (โหมด Full-screen): คลิกที่บล็อกข้อความระหว่างอยู่ใน Adjust Mode เพื่อสั่งหยุดแปลตำแหน่งนั้น เหมาะสำหรับส่วนของเมนู, HUD หรือ Log ที่ไม่มีการเปลี่ยนแปลง
 - **Profiles** (Settings → Profiles): ตั้งค่าแยกเฉพาะแอป ทั้งภาษาต้นทาง, Engine, การเปิด/ปิด Genderless Mode, ชั้นข้อมูล Glossary และ Zone ที่อ้างอิงตำแหน่งตามหน้าต่างแอป (ขยับตามเมื่อย้ายหน้าต่างแอป)
 - **Glossary** (Settings → Glossary): จับคู่คำศัพท์ต้นทางกับคำแปลภาษาไทยที่ตายตัว โดย Glossary ของ Profile จะทำงานซ้อนทับ (Override) ค่าของ Global สามารถ Import/Export เป็นไฟล์ JSON ได้
+- **Translation Pack** (Settings → Profiles): เลือก Translation Pack และ Chapter ให้แต่ละ Profile หนึ่งโฟลเดอร์ต่อหนึ่งเกม ประกอบด้วย `pack.json`, `glossary.json` และไฟล์บท `.jsonl` วางไว้ในโฟลเดอร์ `translation_packs` ข้างไฟล์ `config.toml` (ปุ่ม **Open packs folder** เปิดโฟลเดอร์นี้ให้) คำศัพท์ใน Translation Pack ใช้เมื่อคำนั้นไม่มีใน Glossary ของคุณ ส่วนคำที่มีใน Glossary ใช้คำของ Glossary บรรทัดที่มาจาก Translation Pack จะแสดงตามที่แปลไว้ ไม่ผ่าน Genderless Mode
 - **Genderless Mode** (Settings → General): ลบคำลงท้ายและสรรพนามบุรุษที่หนึ่งที่ระบุเพศออกจากคำแปลภาษาไทย (เช่น ครับ/ค่ะ/ผม/ฉัน → รูปแบบที่เป็นกลาง)
 - **Text Style** (Settings → Text Style): ปรับแต่ง Font, ขนาด, สี, เส้นขอบ และพื้นหลัง โดยจะแสดงผลบน Overlay แบบเรียลไทม์
 - **UI Language** (Settings → General): เลือกภาษาของหน้าต่างโปรแกรมและเมนู Tray ของ Langception ระหว่าง English หรือ ไทย (Thai) เมื่อกดบันทึกจะมีผลกับทุกหน้าต่างที่เปิดอยู่ทันที (ยกเว้นข้อความ Log ที่แสดงไปแล้วจะยังคงเป็นภาษาเดิม) *(ส่วนชื่อภาษาต้นทาง/ปลายทางในเมนูเลือกภาษาจะแสดงเป็นชื่อภาษานั้นๆ โดยตรง)*

@@ -26,6 +26,7 @@ A pack folder is the only output. The app loads it and never edits it, so every 
   "exe": "reverse1999.exe",
   "source_lang": "en",
   "target_lang": "th",
+  "version": "1.0.0",
   "source": "https://uttu.merui.net/story/main/",
   "style": { "genderless": false },
   "cast": { "Vertin": "f", "Creius": "m" },
@@ -36,6 +37,7 @@ A pack folder is the only output. The app loads it and never edits it, so every 
 ```
 
 - `id` equals the folder name. `exe` lets the app offer the pack for the matching Profile.
+- `version` is `X.Y.Z`. Raise it before every publish that changes a file. Step 7 refuses the same version with other files.
 - `cast` is speaker -> `m` or `f`, only for speakers whose gender is known. It keeps later chapters consistent.
 - `chapters` holds what the app's chapter picker shows. Titles, never counts.
 - `style.genderless` is `false` by default. Set it to `true` only when the user wants the pack to match the app's Genderless Mode.
@@ -55,7 +57,7 @@ Each JSONL line:
 
 The user picks one pack (and optionally one chapter). A captured line that matches a pack line is shown from the pack. Any other line goes to the selected Translate Engine, with the pack Glossary merged under the app's own Glossary (pack, then global, then Profile; the later wins).
 
-Packs live in the `translation_packs` folder beside the app's `config.toml`. Settings → Profiles → **Open packs folder** opens it. A pack copied there while the app is open lists on the Profiles tab after the `↻` beside the pack select is pressed. The loop needs no refresh: it reads the pack from disk each time the Profile's app comes back to the front.
+Packs live in the `translation_packs` folder beside the app's `config.toml`. Settings → **Translation Packs** lists every pack the repo publishes, and downloads or updates the one the user picks. Copying a folder there by hand still works. Settings → Profiles → **Open packs folder** opens it. A pack that lands there while the app is open lists on the Profiles tab after the `↻` beside the pack select is pressed. The loop needs no refresh: it reads the pack from disk each time the Profile's app comes back to the front.
 
 A pack line skips the engine, so its names and gender wording are whatever the pack says. Two guarantees keep that manageable:
 
@@ -127,6 +129,18 @@ Fix every error by retranslating the listed lines. Clear every glossary and cast
 ### 6. Report
 
 Lines extracted, lines translated, Glossary entries, cast, homoglyphs folded, validator warnings still open, and the validator summary. List any transcript line you dropped and why.
+
+### 7. Publish
+
+```
+node .agents/skills/build-translation-pack/scripts/publish_pack.mjs <pack-folder>
+```
+
+The script runs the validator again and stops on an error. It writes `translation-pack-releases/<id>-<version>.zip` at the repo root. It adds the pack's entry to `translation-pack-releases/catalog.json` with the SHA-256 and size of every file, the zip's size, and its download URL. With the same Node version, the same files give the same zip, so a second run changes no byte. Add `--dry-run` to see the report without writing anything.
+
+Raise `version` before every publish that changes a file. The script refuses a version lower than the one in the catalog, and the same version with other files. It deletes the pack's older zips and keeps the one before, because the raw CDN serves the previous catalog for about 5 minutes.
+
+Commit and push with the two git commands the script prints. A player's app sees the pack the next time the Translation Packs tab reads the catalog, on its first click or on the `↻`.
 
 ## Adding a chapter to an existing pack
 

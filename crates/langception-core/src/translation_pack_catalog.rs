@@ -39,6 +39,7 @@
 
 use crate::model_packs::{file_state, install_pinned_archive, validate_entry_name, FileState, PackError, PackFile};
 use crate::pack_downloader::{PackBody, PackTransport};
+use crate::translation_pack::MANIFEST_FILE;
 use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::fs;
@@ -77,9 +78,6 @@ const CATALOG_TIMEOUT: Duration = Duration::from_secs(30);
 /// a stalled source needs a time limit to end the wait. Ten minutes is
 /// thousands of times a 300 KB pack on a slow line.
 const ARCHIVE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
-
-/// The one file every pack is made of, and the catalog must pin.
-const PACK_MANIFEST_FILE: &str = "pack.json";
 
 /// One published pack as the catalog lists it. `files` pins every file of
 /// the pack's archive; `version` is display only and never compared.
@@ -223,7 +221,7 @@ impl CatalogEntry {
                 size: file.size,
             });
         }
-        if !names.contains(PACK_MANIFEST_FILE) {
+        if !names.contains(MANIFEST_FILE) {
             return Err(invalid("lists no pack.json"));
         }
 
@@ -337,15 +335,14 @@ pub enum InstalledState {
     Update,
 }
 
-/// Reads the pack's folder against the entry's pins, from disk alone. No
-/// `pack.json` in the folder is [`InstalledState::NotInstalled`] whatever
-/// else is there — the same test [`crate::translation_pack::discover`] makes
-/// before it lists a pack, so a pack the Profiles tab can bind to never
-/// reads as not installed. Hashing every pinned file is what makes an
-/// edited pack read as [`InstalledState::Update`] with no state file.
+/// Reads the pack's folder against the entry's pins, from disk alone. A
+/// folder with no `pack.json` is [`InstalledState::NotInstalled`] whatever
+/// else is there, and a pack the Profiles tab lists never reads as not
+/// installed. Hashing every pinned file is what makes an edited pack read
+/// as [`InstalledState::Update`] with no state file.
 pub fn installed_state(entry: &CatalogEntry, packs_root: &Path) -> InstalledState {
     let dir = packs_root.join(&entry.id);
-    if !dir.join(PACK_MANIFEST_FILE).is_file() {
+    if !dir.join(MANIFEST_FILE).is_file() {
         return InstalledState::NotInstalled;
     }
     let every_pin_matches = entry
@@ -400,8 +397,8 @@ pub enum CatalogError {
 
 // ---- the transport side: read the list, download one archive ----
 
-/// The catalog at `url`: one GET, a 30 second timeout, a size cap, a
-/// parse. The time limit covers the whole exchange, connect to last byte.
+/// The catalog at `url`: one GET, a time limit, a size cap, a parse. The
+/// time limit covers the whole exchange, connect to last byte.
 pub async fn fetch_catalog(
     transport: &dyn PackTransport,
     url: &str,
@@ -572,13 +569,6 @@ fn archive_body_error(fault: BodyFault, limit: u64) -> CatalogError {
 
 #[cfg(test)]
 mod tests {
-    //! The catalog end to end against a scripted transport, no network:
-    //! every parse rule, the three installed states read from a temp packs
-    //! root, the two fetches under their caps, and the install that
-    //! [`crate::translation_pack::discover`] then lists. The archives are
-    //! built in memory over a two-file pack, the way the Model Pack tests
-    //! build theirs.
-
     use super::*;
     use crate::model_packs::{residue_dir_sibling, sweep_residue};
     use crate::pack_downloader::{HttpPackTransport, PackFetchError, PackResponse};
@@ -748,8 +738,6 @@ mod tests {
         out
     }
 
-    /// A two-file pack as a publishable folder holds it: the manifest and
-    /// one chapter of two lines.
     fn pack_files(id: &str) -> Vec<(String, Vec<u8>)> {
         let manifest = format!(
             r#"{{"id": "{id}", "name": "Game", "source_lang": "en", "target_lang": "th", "version": "1.0.0"}}"#
@@ -761,7 +749,6 @@ mod tests {
         ]
     }
 
-    /// A catalog entry pinning exactly these files.
     fn entry_pinning(id: &str, files: &[(String, Vec<u8>)]) -> CatalogEntry {
         CatalogEntry {
             id: id.to_string(),
@@ -1054,8 +1041,6 @@ mod tests {
         let entry = entry_pinning(the_pack_id(), &files);
         let packs_root = scratch.path.join("translation_packs");
 
-        // A root that does not exist yet, a root without the pack, and a
-        // pack folder that holds a chapter but no manifest.
         assert_eq!(installed_state(&entry, &packs_root), InstalledState::NotInstalled);
         fs::create_dir_all(&packs_root).unwrap();
         assert_eq!(installed_state(&entry, &packs_root), InstalledState::NotInstalled);
@@ -1092,16 +1077,13 @@ mod tests {
         fs::write(dir.join("ch-1.jsonl"), &edited).unwrap();
         assert_eq!(installed_state(&entry, &packs_root), InstalledState::Update);
 
-        // A chapter that grew.
         fs::write(dir.join("ch-1.jsonl"), [&files[1].1[..], b"{}\n"].concat()).unwrap();
         assert_eq!(installed_state(&entry, &packs_root), InstalledState::Update);
 
-        // A chapter that is gone.
         fs::write(dir.join("ch-1.jsonl"), &files[1].1).unwrap();
         fs::remove_file(dir.join("ch-1.jsonl")).unwrap();
         assert_eq!(installed_state(&entry, &packs_root), InstalledState::Update);
 
-        // The manifest itself differs from the catalog's.
         write_files(&dir, &files);
         fs::write(dir.join("pack.json"), "{}").unwrap();
         assert_eq!(installed_state(&entry, &packs_root), InstalledState::Update);
@@ -1491,7 +1473,6 @@ mod tests {
         assert_eq!(tree(&scratch.path), before, "a rejected archive changes nothing");
     }
 
-    /// An archive that is not a zip at all.
     #[test]
     fn an_unreadable_archive_is_rejected() {
         let scratch = Scratch::new("install-not-a-zip");

@@ -2148,9 +2148,6 @@ const CATALOG_STATE = {
 
 const packWord = (key) => t(`settings.translation_packs.${key}`);
 
-// The headline is the Model Pack rows' (packRowEl): name and tags left, the
-// pill and the action right, the progress bar between while a download runs.
-// Under it sits one hint line for each thing the row has to say.
 function catalogRowEl(row) {
   const [tone, word, action] = CATALOG_STATE[row.state];
   const downloading = catalogDownloads.has(row.id);
@@ -2180,8 +2177,6 @@ function catalogRowEl(row) {
   pill.className = tone ? `pill ${tone}` : "pill";
   pill.textContent = packWord(word);
 
-  // One action: a download in flight disables its own button, a rejected one
-  // offers Retry, and the state's label covers the rest.
   const label = downloading ? "downloading" : failure ? "retry_btn" : action;
   const actions = document.createElement("span");
   actions.className = "pack-actions";
@@ -2232,8 +2227,6 @@ function renderPackCatalog() {
   packsNote.textContent = note;
   packsNote.classList.toggle("hidden", !note);
   packsList.replaceChildren(...catalogRows.map(catalogRowEl));
-  // The empty state waits for an answer: until one lands, while a read is
-  // out, and when the catalog could not be read, the note speaks instead.
   packsEmpty.classList.toggle(
     "hidden",
     catalogRevision === 0 || catalogReading || Boolean(catalogError) || catalogRows.length > 0,
@@ -2242,8 +2235,7 @@ function renderPackCatalog() {
   packsRefreshBtn.setAttribute("aria-label", t("settings.translation_packs.refresh_title"));
 }
 
-// The one place an answer becomes the rows, a read's or a download's. A null
-// or malformed answer is an empty list, as loadTranslationPacks reads one.
+// The one place an answer becomes the rows, a read's or a download's.
 function setPackCatalog(dto) {
   catalogRevision += 1;
   catalogRows = Array.isArray(dto?.packs) ? dto.packs : [];
@@ -2251,7 +2243,6 @@ function setPackCatalog(dto) {
   renderPackCatalog();
 }
 
-// One catalog read, for the tab's first click, ↻ and the folder button.
 async function loadPackCatalog() {
   const revision = catalogRevision;
   catalogReading = true;

@@ -272,7 +272,7 @@ impl PackError {
 }
 
 /// The file names a pack is made of.
-const MANIFEST_FILE: &str = "pack.json";
+pub(crate) const MANIFEST_FILE: &str = "pack.json";
 const GLOSSARY_FILE: &str = "glossary.json";
 
 /// One line of a chapter file. `speaker`, `type` and `part` serve the

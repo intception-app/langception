@@ -74,7 +74,6 @@ fn every_pack_in_the_committed_catalog_installs_and_loads() {
         )
     });
 
-    // An empty `packs` list passes: there is nothing to check.
     let scratch = Scratch::new("install");
     let packs_root = scratch.join("translation_packs");
     let releases_before = names_in(&releases);

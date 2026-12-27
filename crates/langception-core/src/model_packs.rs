@@ -686,8 +686,9 @@ pub fn residue_dir_sibling(active_dir: &Path, name: &str) -> PathBuf {
 /// downloads beside it — every one [`RESIDUE_PREFIX`]-named. `dir` is the
 /// active models directory for a Model Pack install and the packs root for
 /// a Translation Pack download. Entries carrying this process's pid are
-/// skipped (the app is single-instance; the guard is re-entrancy paranoia,
-/// never a race the sweep needs to win).
+/// skipped: two Translation Pack downloads can run at once in one process
+/// and each sweeps first, so the guard is what keeps the other download's
+/// temp and staging directory.
 pub fn sweep_residue(dir: &Path) {
     let pid_tag = format!("-{}", std::process::id());
     let ours = |name: &str| name.contains(&pid_tag);
@@ -708,8 +709,6 @@ pub fn sweep_residue(dir: &Path) {
             }
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.starts_with(RESIDUE_PREFIX) && !ours(&name) {
-                // A sibling is a staging directory or a download's staged
-                // temp file, and each needs its own removal.
                 if path.is_dir() {
                     let _ = fs::remove_dir_all(&path);
                 } else {

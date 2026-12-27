@@ -1806,10 +1806,6 @@ async fn download_translation_pack_with(
     outcome
 }
 
-/// The download itself, in order: the catalog, its entry, a sweep of the
-/// residue a crashed run left beside the packs root, the archive into a
-/// residue-named temp, the install on the blocking pool, the temp removed
-/// on every exit path, and the listing as it stands afterwards.
 async fn download_catalog_pack(
     transport: CatalogTransport,
     catalog_url: &str,
@@ -2484,14 +2480,12 @@ mod translation_pack_catalog_tests {
 
     // ---- a pack, as the publish step ships it ----
 
-    /// A pack's manifest for folder `id`.
     fn manifest(id: &str) -> String {
         format!(
             r#"{{"id": "{id}", "name": "Game", "source_lang": "en", "target_lang": "th", "version": "1.0.0"}}"#
         )
     }
 
-    /// A pack's two files: the manifest for folder `id`, and one chapter.
     fn pack_files(id: &str) -> Vec<(String, String)> {
         vec![
             ("pack.json".to_string(), manifest(id)),
@@ -2520,7 +2514,6 @@ mod translation_pack_catalog_tests {
             .collect()
     }
 
-    /// One catalog entry pinning `files`.
     fn entry(id: &str, name: &str, files: &[(String, String)]) -> Value {
         json!({
             "id": id,
@@ -2563,7 +2556,6 @@ mod translation_pack_catalog_tests {
 
     // ---- the scripted transport ----
 
-    /// One scripted answer to a fetch.
     enum Reply {
         /// The source cannot be reached.
         Unreachable(&'static str),
@@ -2596,7 +2588,6 @@ mod translation_pack_catalog_tests {
             self.contacted.lock().unwrap().clone()
         }
 
-        /// The transport argument the functions under test take.
         fn as_transport(self: Arc<Self>) -> CatalogTransport {
             Ok(self as Arc<dyn PackTransport>)
         }
@@ -3017,7 +3008,6 @@ mod translation_pack_catalog_tests {
         assert!(residue(&scratch.0).is_empty(), "{:?}", residue(&scratch.0));
         assert!(!stale.exists(), "a crashed run's residue is swept");
 
-        // A second download of the same pack lands the same files.
         let (again, _) = download(&packs_root).await;
         assert_eq!(
             ids(&again.unwrap()),

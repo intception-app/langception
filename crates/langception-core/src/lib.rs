@@ -23,6 +23,7 @@ pub mod profile;
 pub mod sample;
 pub mod sidecar;
 pub mod translate_cache;
+pub mod translation_pack;
 pub mod prompt;
 pub mod prompt_preset;
 pub mod update;

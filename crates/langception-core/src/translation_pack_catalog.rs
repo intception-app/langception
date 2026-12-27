@@ -580,6 +580,7 @@ mod tests {
     //! build theirs.
 
     use super::*;
+    use crate::model_packs::{residue_dir_sibling, sweep_residue};
     use crate::pack_downloader::{HttpPackTransport, PackFetchError, PackResponse};
     use crate::translation_pack::{discover, PackSelection, TranslationPack};
     use async_trait::async_trait;
@@ -1507,6 +1508,46 @@ mod tests {
             "{error}"
         );
         assert_eq!(tree(&scratch.path), before);
+    }
+
+    // ---- the sweep a download runs first ----
+
+    /// Residue beside the packs root is a directory (staging) or a file
+    /// (a download's temp), and either is this process's or a crashed
+    /// run's. The sweep removes a crashed run's and keeps this process's.
+    #[test]
+    fn the_sweep_removes_a_crashed_runs_sibling_file_and_keeps_this_process_s() {
+        let scratch = Scratch::new("sweep-sibling-file");
+        let packs_root = scratch.path.join("translation_packs");
+        fs::create_dir_all(&packs_root).unwrap();
+        let crashed_pid = std::process::id().wrapping_add(1);
+        let crashed = |name: &str| {
+            scratch
+                .path
+                .join(format!(".langception-{name}-{crashed_pid}"))
+        };
+        let crashed_file = crashed("pack-game-download-1");
+        let crashed_dir = crashed("pack-game-staging");
+        let ours_file = residue_dir_sibling(&packs_root, "pack-game-download-2");
+        let ours_dir = residue_dir_sibling(&packs_root, "pack-game-staging");
+        let neighbor = scratch.path.join("translation-cache.json");
+        fs::write(&crashed_file, "half an archive").unwrap();
+        fs::create_dir_all(&crashed_dir).unwrap();
+        fs::write(crashed_dir.join("pack.json"), "half a pack").unwrap();
+        fs::write(&ours_file, "an archive in flight").unwrap();
+        fs::create_dir_all(&ours_dir).unwrap();
+        fs::write(ours_dir.join("pack.json"), "a pack being verified").unwrap();
+        fs::write(&neighbor, "{}").unwrap();
+
+        sweep_residue(&packs_root);
+
+        assert!(!crashed_file.exists(), "a crashed run's download temp goes");
+        assert!(!crashed_dir.exists(), "a crashed run's staging directory goes");
+        assert!(
+            ours_file.is_file() && ours_dir.join("pack.json").is_file(),
+            "this process's own residue stays: it may be in flight"
+        );
+        assert!(neighbor.is_file(), "nothing without the residue prefix is touched");
     }
 
     // ---- the real network, by hand ----

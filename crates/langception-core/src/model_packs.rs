@@ -708,7 +708,13 @@ pub fn sweep_residue(dir: &Path) {
             }
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.starts_with(RESIDUE_PREFIX) && !ours(&name) {
-                let _ = fs::remove_dir_all(&path);
+                // A sibling is a staging directory or a download's staged
+                // temp file, and each needs its own removal.
+                if path.is_dir() {
+                    let _ = fs::remove_dir_all(&path);
+                } else {
+                    let _ = fs::remove_file(&path);
+                }
             }
         }
     }

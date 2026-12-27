@@ -154,7 +154,7 @@ impl Catalog {
     /// The pack with this id.
     pub fn get(&self, id: &str) -> Option<&CatalogEntry> {
         self.packs
-            .binary_search_by(|entry| id.cmp(entry.id.as_str()))
+            .binary_search_by(|entry| entry.id.as_str().cmp(id))
             .ok()
             .map(|index| &self.packs[index])
     }
@@ -883,6 +883,19 @@ mod tests {
         let catalog = Catalog::parse(&catalog_text(CATALOG_SCHEMA, &listed)).unwrap();
         let ids: Vec<&str> = catalog.packs().iter().map(|entry| entry.id.as_str()).collect();
         assert_eq!(ids, ["alpha", "alpha-2", "mid", "zeta-game"]);
+    }
+
+    #[test]
+    fn get_finds_every_pack_however_many_the_list_holds() {
+        let listed = ["alpha-2", "mid", "zeta-game", "a", "zz", "m"].map(valid_entry);
+        let catalog = Catalog::parse(&catalog_text(CATALOG_SCHEMA, &listed)).unwrap();
+        for entry in catalog.packs() {
+            assert_eq!(catalog.get(&entry.id), Some(entry), "{} finds itself", entry.id);
+        }
+        // An id that sorts between listed ones is absent, not a neighbor's.
+        for absent in ["alpha", "alpha-1", "b", "mi", "n", "zzz"] {
+            assert_eq!(catalog.get(absent), None, "{absent} is not in the list");
+        }
     }
 
     #[test]

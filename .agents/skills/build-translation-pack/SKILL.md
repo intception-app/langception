@@ -1,0 +1,143 @@
+---
+name: build-translation-pack
+description: Build a Langception Translation Pack, the pre-translated EN to TH dialogue lines the app looks up by OCR text, for one game. Pulls the transcript from its source, cleans it, locks the pack Glossary and cast, translates in story order, and writes pack.json + glossary.json + one JSONL per chapter that passes scripts/validate_pack.mjs. Use whenever the user asks to dig out, extract, scrape, pre-translate or rebuild game dialog for Langception, add a chapter or a game to an existing pack, even when they do not say "pack".
+---
+
+# Build a translation pack
+
+A pack folder is the only output. The app loads it and never edits it, so every rule below is about what the app's lookup can trust.
+
+## Pack folder contract
+
+```
+<translation_packs>/<pack-id>/          one pack per game
+  pack.json          manifest, see below
+  glossary.json      the pack's own Glossary: flat object, source term -> Thai. Same shape as the app's Glossary JSON export.
+  <chapter>.jsonl    one screen line per line, story order. One file per chapter; the file stem is the chapter id (ch-14, ch-14sp).
+```
+
+`pack.json`:
+
+```json
+{
+  "schema": 1,
+  "id": "reverse-1999",
+  "name": "Reverse: 1999",
+  "exe": "reverse1999.exe",
+  "source_lang": "en",
+  "target_lang": "th",
+  "source": "https://uttu.merui.net/story/main/",
+  "style": { "genderless": false },
+  "cast": { "Vertin": "f", "Creius": "m" },
+  "chapters": {
+    "ch-14": { "title_en": "...", "title_th": "...", "subtitle_en": "...", "subtitle_th": "...", "game_version": "4.0", "source": "https://..." }
+  }
+}
+```
+
+- `id` equals the folder name. `exe` lets the app offer the pack for the matching Profile.
+- `cast` is speaker -> `m` or `f`, only for speakers whose gender is known. It keeps later chapters consistent.
+- `chapters` holds what the app's chapter picker shows. Titles, never counts.
+- `style.genderless` is `false` by default. Set it to `true` only when the user wants the pack to match the app's Genderless Mode.
+
+Each JSONL line:
+
+```json
+{"en":"Ah, gotcha.","th":"อ๊ะ เจอแล้ว","speaker":"Lilya","type":"dialog","part":1}
+```
+
+- `en` and `th` are required and non-empty. `speaker` (the English speaker label, without quotes), `type` (`dialog`, `narration`, `screen_text`, `location`, `title`), `part` are optional context.
+- One line is one screen page as the game shows it, exactly as the transcript lists it. Never merge or split transcript lines.
+- Chapter and part titles are `title` lines, in place, so the app can translate a title card.
+- No derived files. No counts in `pack.json`. The app globs `*.jsonl` and counts for itself.
+
+## How the app uses a pack
+
+The user picks one pack (and optionally one chapter). A captured line that matches a pack line is shown from the pack. Any other line goes to the selected Translate Engine, with the pack Glossary merged under the app's own Glossary (pack, then global, then Profile; the later wins).
+
+A pack line skips the engine, so its names and gender wording are whatever the pack says. Two guarantees keep that manageable:
+
+- A line whose `en` contains a glossary term carries that term's Thai in `th` (the validator checks it). The app can therefore swap in a different spelling from its own Glossary.
+- A speaker's lines use one gender's wording, matching `cast` (the validator checks it).
+
+## Inputs
+
+Ask only for what is missing, then proceed on these defaults:
+
+| Input | Default |
+|---|---|
+| game id / folder | kebab-case of the game name, e.g. `reverse-1999` |
+| exe | ask, it binds the pack to the app Profile |
+| transcript source | the game's recipe below, or a path the user gives |
+| Glossary | an existing pack `glossary.json` first. For a new term, use the user's app Glossary spelling when it has one, else decide once |
+| `style.genderless` | `false` |
+| chapters | the ones the user names |
+
+## Steps
+
+### 1. Fetch
+
+One request per chapter. Cache the raw page under `sources/<slug>.html` in the scratch folder and never refetch a cached one. Report each chapter URL in the final report.
+
+### 2. Extract
+
+Split the transcript into ordered lines: speaker, text, type, part. Drop image, music, scene and UI rows. Decode HTML entities. Keep `...`, `—`, quotes and the final punctuation exactly as the source has them.
+
+Fold homoglyphs: any Cyrillic, Greek or full-width letter inside English text becomes its Latin look-alike (`в`→`b`, `е`→`e`, `а`→`a`, `о`→`o`, `р`→`p`, `с`→`c`). A lowercase Cyrillic letter can stand for either case (`Su-02ве` is `Su-02Be` in the game), so confirm each folded word against the game's own spelling and fold both `en` and `th`. List every folded word in the report.
+
+### 3. Glossary and cast, then stop for review
+
+Collect every proper noun: speakers, names, places, items, factions, titles. For each, the Thai spelling is:
+
+1. the pack's existing `glossary.json`, when the term is there. Never add a second spelling.
+2. the user's app Glossary, when the term is there.
+3. otherwise one new spelling, decided once, used everywhere.
+
+Leave out terms that are also common words (`Dust` the character vs dust). Narrow a faction to its phrase (`the Doves`) when the bare word also names a bird.
+
+Fill `cast` for every speaker you can place from the story. Leave out speakers you cannot place, and list them for the user.
+
+Write `glossary.json`, show the user the Glossary and cast with a count of lines each entry touches, and wait for their approval before translating. A wrong name or gender here multiplies across the whole pack.
+
+### 4. Translate
+
+Translate part by part in story order, 40 to 60 lines per call, with the previous 3 lines passed as read-only context. Input is numbered JSON lines, output is the same lines with `th` filled, same count and order.
+
+Rules for every line:
+
+- Terms use `glossary.json` spellings exactly. A new term mid-chapter goes into `glossary.json` first.
+- Gender follows the speaker. A speaker in `cast` keeps that gender's pronouns and particles across every line. A speaker with no cast entry (including `???`) stays neutral: ฉัน, no ครับ ค่ะ คะ.
+- `style.genderless` true overrides the rule above: no ครับ ค่ะ คะ จ้า จ้ะ นะครับ นะคะ, and ฉัน for first person, never ผม หนู.
+- Keep `?`, `…`, `—` and quotation marks from the source. Drop the statement full stop and the exclamation mark.
+- Keep numerals as Arabic digits. Keep acronyms and codes (SPDM, Su-02Be) in Latin letters.
+- Translate what the line does in its scene, not word by word. Idioms stay idioms (bark and bite keeps its dog).
+
+### 5. Validate and fix
+
+After every chunk:
+
+```
+node .agents/skills/build-translation-pack/scripts/validate_pack.mjs <pack-folder>
+```
+
+Fix every error by retranslating the listed lines. Clear every glossary and cast warning the same way, or explain in the report why it stays. The other warnings stay in the report for the user.
+
+### 6. Report
+
+Lines extracted, lines translated, Glossary entries, cast, homoglyphs folded, validator warnings still open, and the validator summary. List any transcript line you dropped and why.
+
+## Adding a chapter to an existing pack
+
+Read the pack's `glossary.json`, `cast` and `pack.json` first and reuse all three. Add one `<chapter>.jsonl`, one entry under `chapters`, and any new terms to `glossary.json`. Never rewrite the other chapter files.
+
+## Source recipe: UTTU wiki (Reverse: 1999)
+
+- Index of chapters: `https://uttu.merui.net/story/main/` (slugs `chapter-0` … `chapter-15sp`).
+- Transcript page: `https://uttu.merui.net/story/main/<slug>/en/`. One page embeds every part.
+- The text sits in `<script type="text/plain" id="chaptersData">` as JSON: `chapters[]`, each with `title` and `content`, an HTML string.
+- In `content`: `<b …>Speaker:</b> Text<br>` is `dialog`, `<i>Text</i>` is `narration`, `<div class="scene-row">…`, `<img …>` and `<div class="music-cue">…` are dropped. Split on `<br>`.
+- The wiki hides some words behind Cyrillic look-alikes (`Su-02ве` for `Su-02Be`). Step 2 folds them.
+
+## What the app does with a line (why the rules exist)
+
+The app lowercases both sides, drops everything except a-z, 0-9 and the final punctuation class, then looks for an exact hit. Spacing, line breaks and a missing full stop never matter. A line only fails when its letters differ, so the English side must be the game's real text, not a paraphrase or a cleanup.

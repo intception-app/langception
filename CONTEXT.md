@@ -23,7 +23,7 @@ A Text Block position the user marked as not-to-be-translated, consulted in full
 _Avoid_: blacklist, ignore list
 
 **Profile**:
-A per-app configuration: which app it targets, the source language, engines, and any Capture Zones. A Profile is active while its app is the foreground window.
+A per-app configuration: which app it targets, the source language, engines, any Capture Zones, and an optional Translation Pack binding. A Profile is active while its app is the foreground window.
 _Avoid_: app config, preset, per-app setting
 
 **Source Language**:
@@ -107,12 +107,20 @@ A named pair of base instructions (per-block translation and screen-reading) tha
 _Avoid_: prompt template, style preset, persona
 
 **Translation Cache**:
-A store of earlier Translate Engine outputs, reused whenever the same text is translated again for the same language pair and engine. It applies in classic Reading Mode only, sits below the Glossary (a Glossary match always wins), survives app restarts, and can be cleared in Settings.
+A store of earlier Translate Engine outputs, reused whenever the same text is translated again for the same language pair and engine. It applies in classic Reading Mode only, sits below the Glossary and the Translation Pack (a Glossary or pack match always wins), survives app restarts, and can be cleared in Settings.
 _Avoid_: translation memory, history, response cache
 
 **Translation Context**:
 A translation-loop setting that appends the most recent successful translations of the same Capture Zone to the prompt, keeping consecutive text consistent in tone and naming. 0 (default) disables it.
 _Avoid_: history, memory, cache
+
+**Translation Pack**:
+A folder of pre-translated screen lines for one game, built outside the app. A Profile can bind to one pack and to one chapter of it. A captured block whose text matches a pack line, after normalization, is shown from the pack before any Translate Engine call. A block that matches nothing goes to the engine as usual.
+_Avoid_: translation memory, script database, pre-translation file, dialog pack
+
+**Pack Glossary**:
+The Glossary shipped inside a Translation Pack. It sits under the app's own Glossary, so a global or Profile entry wins on conflict. Engine-translated lines use it for names the user has no entry for.
+_Avoid_: pack names, name table, pack dictionary
 
 ### App
 

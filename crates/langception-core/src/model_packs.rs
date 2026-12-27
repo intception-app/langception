@@ -667,11 +667,14 @@ fn active_dir_parent(active_dir: &Path) -> PathBuf {
         .to_path_buf()
 }
 
-/// A [`RESIDUE_PREFIX`]-named directory beside the active models
-/// directory, pid-tagged so a concurrent assembly's sweep skips it —
-/// the one composer every staging-style artifact names through (the
-/// pack archive's staging dir, the downloader's staged download temp).
-pub(crate) fn residue_dir_sibling(active_dir: &Path, name: &str) -> PathBuf {
+/// A [`RESIDUE_PREFIX`]-named path beside `active_dir`, pid-tagged so a
+/// concurrent assembly's sweep skips it — the one composer every
+/// staging-style artifact is named through: the pack archive's staging
+/// directory and the downloader's staged download temp beside the active
+/// models directory, and a Translation Pack's staging directory and
+/// download temp beside the packs root (`active_dir` is the packs root
+/// there).
+pub fn residue_dir_sibling(active_dir: &Path, name: &str) -> PathBuf {
     active_dir_parent(active_dir).join(format!(
         "{RESIDUE_PREFIX}{name}-{}",
         std::process::id()
@@ -679,14 +682,16 @@ pub(crate) fn residue_dir_sibling(active_dir: &Path, name: &str) -> PathBuf {
 }
 
 /// Removes the transient residue of a crashed install: copy temps and
-/// replacement backups inside the active directory, staging directories
-/// beside it — every one [`RESIDUE_PREFIX`]-named. Entries carrying this
-/// process's pid are skipped (the app is single-instance; the guard is
-/// re-entrancy paranoia, never a race the sweep needs to win).
-fn sweep_residue(active_dir: &Path) {
+/// replacement backups inside `dir`, staging directories and staged
+/// downloads beside it — every one [`RESIDUE_PREFIX`]-named. `dir` is the
+/// active models directory for a Model Pack install and the packs root for
+/// a Translation Pack download. Entries carrying this process's pid are
+/// skipped (the app is single-instance; the guard is re-entrancy paranoia,
+/// never a race the sweep needs to win).
+pub fn sweep_residue(dir: &Path) {
     let pid_tag = format!("-{}", std::process::id());
     let ours = |name: &str| name.contains(&pid_tag);
-    if let Ok(entries) = fs::read_dir(active_dir) {
+    if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.starts_with(RESIDUE_PREFIX) && !ours(&name) {
@@ -694,11 +699,11 @@ fn sweep_residue(active_dir: &Path) {
             }
         }
     }
-    let parent = active_dir_parent(active_dir);
+    let parent = active_dir_parent(dir);
     if let Ok(entries) = fs::read_dir(&parent) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path == active_dir {
+            if path == dir {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -783,24 +788,47 @@ fn settle_backups(backups: Vec<(PathBuf, PathBuf)>) {
 }
 
 /// Installs one Model Pack from its downloaded archive into the active
-/// models directory: extract to a staging directory OUTSIDE the active
-/// directory, verify every manifest file's size and hash, and only then
-/// move the files in (replacing stale copies). Any verification failure
-/// rejects the WHOLE pack — the active directory is untouched and the
-/// staging residue is removed, so the directory never holds a partial
-/// pack (spec story 23). A failed move restores the replaced files'
-/// old copies ([`settle_backups`]).
-///
-/// The archive layout is the one packaging produces: entries named
-/// exactly as the manifest pins them, either flat or under one shared
-/// top-level directory (an archive of the pack folder). Anything else —
-/// mixed prefixes, entries escaping the directory — is a named error
-/// before any byte is written.
+/// models directory: the manifest's files, each verified against its pin
+/// before any lands, staged beside the active directory. The contract is
+/// [`install_pinned_archive`]'s — this is its Model Pack call, with the
+/// active directory both the destination and the directory staging sits
+/// beside.
 pub fn install_pack_archive(
     archive: &Path,
     id: PackId,
     pack: &PackSpec,
     active_dir: &Path,
+) -> Result<(), PackError> {
+    install_pinned_archive(archive, id.as_str(), &pack.files, active_dir, active_dir)
+}
+
+/// Installs a downloaded archive whose every file is pinned: extract to a
+/// staging directory OUTSIDE `dest_dir`, verify every pinned file's size and
+/// hash, and only then move the files in (replacing stale copies). Any
+/// verification failure rejects the WHOLE archive — `dest_dir` is untouched
+/// and the staging residue is removed, so the directory never holds a partial
+/// pack (spec story 23). A failed move restores the replaced files' old
+/// copies ([`settle_backups`]).
+///
+/// `tag` names the pack in the residue names. The staging directory is a
+/// residue-named sibling of `residue_of` (its parent holds it), which keeps
+/// staging on the destination's volume and out of every directory that lists
+/// what is installed: the active models directory for a Model Pack, where
+/// `dest_dir` is `residue_of` itself; the packs root for a Translation Pack,
+/// where `dest_dir` is the pack's folder inside it.
+///
+/// The archive layout is the one packaging produces: entries named exactly
+/// as the pins name them, either flat or under one shared top-level directory
+/// (an archive of the pack folder). Anything else — mixed prefixes, entries
+/// escaping the directory — is a named error before any byte is written. Pins
+/// are plain flat components, so every file extracts to `staging.join(name)`
+/// and no parent is ever created.
+pub fn install_pinned_archive(
+    archive: &Path,
+    tag: &str,
+    files: &[PackFile],
+    dest_dir: &Path,
+    residue_of: &Path,
 ) -> Result<(), PackError> {
     let file = fs::File::open(archive).map_err(|e| PackError::io(archive, e))?;
     let mut zip = zip::ZipArchive::new(file).map_err(|source| PackError::Archive {
@@ -840,14 +868,14 @@ pub fn install_pack_archive(
     // Phase 1: extract + verify every manifest file into staging. The
     // staging directory is removed on every failure path, so a rejected
     // pack leaves no residue anywhere.
-    let staging = staging_dir(active_dir, id.as_str());
+    let staging = staging_dir(residue_of, tag);
     if staging.exists() {
         let _ = fs::remove_dir_all(&staging);
     }
     let staged: Result<Vec<(PathBuf, &PackFile)>, PackError> = (|| {
         fs::create_dir_all(&staging).map_err(|e| PackError::io(&staging, e))?;
-        let mut staged = Vec::with_capacity(pack.files.len());
-        for file in &pack.files {
+        let mut staged = Vec::with_capacity(files.len());
+        for file in files {
             let index = lookup(&file.name).ok_or_else(|| PackError::EntryMissing {
                 file: file.name.clone(),
             })?;
@@ -868,15 +896,15 @@ pub fn install_pack_archive(
         }
     };
 
-    // Phase 2: everything verified — move into the active directory
-    // through [`replace_file`]: a model file path only ever holds the
-    // old bytes or the new bytes, and a failed move restores the old
-    // copy, so the active directory keeps its pre-install state.
-    fs::create_dir_all(active_dir).map_err(|e| PackError::io(active_dir, e))?;
+    // Phase 2: everything verified — move into `dest_dir` through
+    // [`replace_file`]: a pinned path only ever holds the old bytes or the
+    // new bytes, and a failed move restores the old copy, so `dest_dir`
+    // keeps its pre-install state.
+    fs::create_dir_all(dest_dir).map_err(|e| PackError::io(dest_dir, e))?;
     let mut backups = Vec::new();
     let move_result = (|| -> Result<(), PackError> {
         for (staged_path, file) in &staged {
-            let dest = active_dir.join(&file.name);
+            let dest = dest_dir.join(&file.name);
             replace_file(staged_path, &dest, &mut backups)?;
         }
         Ok(())
@@ -936,11 +964,11 @@ pub fn delete_unused_packs(
     Ok(removed)
 }
 
-/// The staging directory for one pack install: a residue-named sibling
-/// of the active directory, so the verified-file rename stays on one
-/// volume and the sidecar's flat directory never sees staging residue.
-fn staging_dir(active_dir: &Path, pack: &str) -> PathBuf {
-    residue_dir_sibling(active_dir, &format!("pack-{pack}-staging"))
+/// The staging directory for one install: a residue-named sibling of
+/// `residue_of`, so the verified-file rename stays on one volume and the
+/// directory that lists what is installed never sees staging residue.
+fn staging_dir(residue_of: &Path, tag: &str) -> PathBuf {
+    residue_dir_sibling(residue_of, &format!("pack-{tag}-staging"))
 }
 
 /// Extracts one zip entry into the staging directory under its manifest
@@ -998,12 +1026,12 @@ fn extract_verified(
     Ok(path)
 }
 
-/// Rejects entry names that would leave the models directory before any
-/// prefix logic runs: the same plain-component rule the manifest
+/// Rejects entry names that would leave the destination directory before
+/// any prefix logic runs: the same plain-component rule the manifest
 /// enforces (no dotfiles, no empty components — a doubled slash or a
-/// `..` smuggle), plus no backslashes (a Windows path smuggled through
-/// a zip), no drive/ADS colons, no absolute or trailing-slash paths.
-fn validate_entry_name(name: &str) -> Result<(), PackError> {
+/// `..` smuggle), plus no backslashes (a Windows path smuggled through a
+/// zip), no drive/ADS colons, no absolute or trailing-slash paths.
+pub(crate) fn validate_entry_name(name: &str) -> Result<(), PackError> {
     let ok = !name.is_empty()
         && !name.starts_with('/')
         && !name.ends_with('/')

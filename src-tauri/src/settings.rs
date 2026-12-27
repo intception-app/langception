@@ -5,8 +5,9 @@
 //! (engine card + OCR language-pack detection), Glossary (full
 //! management + JSON import/export), Profiles (ticket 07: per-app
 //! configuration, each with its own Glossary layer — entry editing plus
-//! the same JSON import/export as the global Glossary, ticket 33), Text
-//! Style, Hotkeys (rebinds apply live), About (with the Update Check,
+//! the same JSON import/export as the global Glossary, ticket 33),
+//! Translation Packs (the published-pack list and the download of one),
+//! Text Style, Hotkeys (rebinds apply live), About (with the Update Check,
 //! ticket 28: the manual check button, the opt-in launch-time check, and
 //! the download-page action).
 //!
@@ -26,13 +27,19 @@ use crate::shell::{
 };
 use langception_core::config::{AppConfig, HotkeySettings};
 use langception_core::glossary::Glossary;
-use langception_core::model_packs::{delete_unused_packs, pack_status, PackId, PackStatus};
-use langception_core::pack_downloader::PackDownloadState;
+use langception_core::model_packs::{
+    delete_unused_packs, pack_status, residue_dir_sibling, sweep_residue, PackId, PackStatus,
+};
+use langception_core::pack_downloader::{HttpPackTransport, PackDownloadState, PackTransport};
 use langception_core::ports::{SourceLanguage, TARGET_LANGUAGE};
 use langception_core::profile::{GenderlessOverride, Profile};
 use langception_core::prompt::{BuiltinPreset, PromptTexts};
 use langception_core::prompt_preset::{ActivePromptPreset, EffectivePrompts};
 use langception_core::translation_pack::{discover, PackListing};
+use langception_core::translation_pack_catalog::{
+    download_pack, fetch_catalog, install_pack, installed_state, Catalog, CatalogError,
+    DEFAULT_CATALOG_URL, InstalledState,
+};
 use langception_core::update::UpdateCheckOutcome;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
@@ -1647,6 +1654,267 @@ pub(crate) fn open_translation_packs_folder(app: AppHandle) {
     let _ = std::process::Command::new("explorer").arg(dir).spawn();
 }
 
+// ---- Translation Packs tab: the catalog and its downloads ----
+// The shell fetches the catalog itself and never takes it from the page.
+// The page passes a pack id and nothing else, so the URL and the pins a
+// download acts on are the ones the app read.
+
+/// One pack as the Translation Packs tab lists it: a catalog entry with
+/// its state on this device, or a pack that is only on disk.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranslationPackRowDto {
+    pub id: String,
+    pub name: String,
+    /// The catalog's version. Empty for a pack that is only on disk.
+    pub version: String,
+    pub exe: Option<String>,
+    /// The archive's size from the catalog. 0 for a pack that is only on disk.
+    pub size_bytes: u64,
+    /// "not-installed" | "current" | "update" | "local".
+    pub state: &'static str,
+    /// Why the pack on disk cannot load, from `discover`. None otherwise.
+    pub error: Option<String>,
+}
+
+/// What both catalog commands answer: the rows, and why the list itself
+/// could not be read when it could not.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranslationPackCatalogDto {
+    /// Why the remote list could not be read. The rows then hold the packs
+    /// on disk only.
+    pub catalog_error: Option<String>,
+    pub packs: Vec<TranslationPackRowDto>,
+}
+
+fn installed_state_code(state: InstalledState) -> &'static str {
+    match state {
+        InstalledState::NotInstalled => "not-installed",
+        InstalledState::Current => "current",
+        InstalledState::Update => "update",
+    }
+}
+
+/// The tab's rows: one per catalog entry with its state from
+/// [`installed_state`], and one with state `local` for every pack on disk
+/// the catalog does not list. Rows sort by name without case, then by id.
+/// Hashing every pinned file of every installed pack reads disk, so this
+/// is not for the main thread.
+fn translation_pack_rows(
+    catalog: Option<&Catalog>,
+    disk: &[PackListing],
+    packs_root: &std::path::Path,
+) -> Vec<TranslationPackRowDto> {
+    let mut rows: Vec<TranslationPackRowDto> = match catalog {
+        Some(catalog) => catalog
+            .packs()
+            .iter()
+            .map(|entry| TranslationPackRowDto {
+                id: entry.id.clone(),
+                name: entry.name.clone(),
+                version: entry.version.clone(),
+                exe: entry.exe.clone(),
+                size_bytes: entry.size_bytes,
+                state: installed_state_code(installed_state(entry, packs_root)),
+                error: disk
+                    .iter()
+                    .find(|listing| listing.id == entry.id)
+                    .and_then(|listing| listing.error.clone()),
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    rows.extend(
+        disk.iter()
+            .filter(|listing| catalog.is_none_or(|catalog| catalog.get(&listing.id).is_none()))
+            .map(|listing| TranslationPackRowDto {
+                id: listing.id.clone(),
+                name: listing.name.clone(),
+                version: String::new(),
+                exe: listing.exe.clone(),
+                size_bytes: 0,
+                state: "local",
+                error: listing.error.clone(),
+            }),
+    );
+    rows.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    rows
+}
+
+/// The transport the catalog commands speak through, or the reason none
+/// could be built. The reason is worded as a list that cannot be reached,
+/// because that is what it means to the tab.
+type CatalogTransport = Result<std::sync::Arc<dyn PackTransport>, String>;
+
+fn catalog_transport() -> CatalogTransport {
+    HttpPackTransport::new()
+        .map(|transport| std::sync::Arc::new(transport) as std::sync::Arc<dyn PackTransport>)
+        .map_err(|error| CatalogError::Fetch(error).to_string())
+}
+
+/// The tab's listing: the packs on disk, and each catalog entry with its
+/// state on this device. A catalog that cannot be read, down to a
+/// transport that cannot be built, is said in `catalog_error` and the
+/// rows are then the packs on disk only. The listing itself never fails.
+async fn translation_pack_catalog_with(
+    transport: CatalogTransport,
+    catalog_url: &str,
+    packs_root: &std::path::Path,
+) -> TranslationPackCatalogDto {
+    let disk = discover(packs_root);
+    let catalog = match transport {
+        Ok(transport) => fetch_catalog(transport.as_ref(), catalog_url)
+            .await
+            .map_err(|error| error.to_string()),
+        Err(unreachable) => Err(unreachable),
+    };
+    match catalog {
+        Ok(catalog) => TranslationPackCatalogDto {
+            catalog_error: None,
+            packs: translation_pack_rows(Some(&catalog), &disk, packs_root),
+        },
+        Err(error) => TranslationPackCatalogDto {
+            catalog_error: Some(error),
+            packs: translation_pack_rows(None, &disk, packs_root),
+        },
+    }
+}
+
+/// Downloads one catalog pack into `packs_root` and answers the listing as
+/// it stands afterwards. Every failure is the message the page shows: the
+/// list could not be read, the id is not in it, the archive did not
+/// arrive, or it failed its pins and nothing changed.
+async fn download_translation_pack_with(
+    transport: CatalogTransport,
+    catalog_url: &str,
+    id: &str,
+    packs_root: &std::path::Path,
+) -> Result<TranslationPackCatalogDto, String> {
+    let outcome = download_catalog_pack(transport, catalog_url, id, packs_root).await;
+    if let Err(error) = &outcome {
+        crate::logging::log(
+            "packs",
+            format!("translation pack download failed: {id}: {error}"),
+        );
+    }
+    outcome
+}
+
+/// The download itself, in order: the catalog, its entry, a sweep of the
+/// residue a crashed run left beside the packs root, the archive into a
+/// residue-named temp, the install on the blocking pool, the temp removed
+/// on every exit path, and the listing as it stands afterwards.
+async fn download_catalog_pack(
+    transport: CatalogTransport,
+    catalog_url: &str,
+    id: &str,
+    packs_root: &std::path::Path,
+) -> Result<TranslationPackCatalogDto, String> {
+    let transport = transport?;
+    let catalog = fetch_catalog(transport.as_ref(), catalog_url)
+        .await
+        .map_err(|error| error.to_string())?;
+    let Some(entry) = catalog.get(id) else {
+        return Err(format!(
+            "{id} is not in the pack list. Refresh the list and try again."
+        ));
+    };
+    let entry = entry.clone();
+    let version = entry.version.clone();
+    let file_count = entry.files.len();
+    crate::logging::log(
+        "packs",
+        format!("translation pack download started: {id} {version}"),
+    );
+
+    sweep_residue(packs_root);
+    // The nanos tell two attempts on one id apart, so neither removes the
+    // other's temp.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|passed| passed.as_nanos())
+        .unwrap_or(0);
+    let temp = residue_dir_sibling(packs_root, &format!("pack-{id}-download-{nanos}"));
+    let _temp = StagedArchive(temp.clone());
+
+    download_pack(transport.as_ref(), &entry, &temp)
+        .await
+        .map_err(|error| error.to_string())?;
+    let bytes = std::fs::metadata(&temp)
+        .map(|meta| meta.len())
+        .unwrap_or(0);
+    let install_root = packs_root.to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || install_pack(&entry, &temp, &install_root))
+        .await
+        .map_err(|e| format!("background task failed: {e}"))?
+        .map_err(|error| error.to_string())?;
+    crate::logging::log(
+        "packs",
+        format!(
+            "translation pack download finished: {id} {version} ({bytes} bytes, {file_count} files)"
+        ),
+    );
+
+    let disk = discover(packs_root);
+    Ok(TranslationPackCatalogDto {
+        catalog_error: None,
+        packs: translation_pack_rows(Some(&catalog), &disk, packs_root),
+    })
+}
+
+/// Removes the staged archive when a download leaves, however it leaves:
+/// success, a failed transfer, a failed install, a panic. Zero residue is
+/// a property of the code's shape, not of anyone's discipline.
+struct StagedArchive(std::path::PathBuf);
+
+impl Drop for StagedArchive {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// The Translation Packs tab's list: every published pack with its state
+/// on this device, and every pack on disk that the list does not have.
+/// Never fails. A list that cannot be read is said in `catalog_error`, and
+/// the packs on disk still show.
+#[tauri::command]
+pub(crate) async fn get_translation_pack_catalog(
+    app: AppHandle,
+) -> Result<TranslationPackCatalogDto, String> {
+    let packs_root = crate::shell::packs_root(&app.state::<AppState>().config_path);
+    Ok(translation_pack_catalog_with(
+        catalog_transport(),
+        DEFAULT_CATALOG_URL,
+        &packs_root,
+    )
+    .await)
+}
+
+/// Downloads one published pack into the packs folder, as a first install,
+/// a re-download or an update, and answers the list as it stands
+/// afterwards. Which of the three it is comes from the catalog's pins
+/// against the files on disk, never from the page.
+#[tauri::command]
+pub(crate) async fn download_translation_pack(
+    app: AppHandle,
+    id: String,
+) -> Result<TranslationPackCatalogDto, String> {
+    let packs_root = crate::shell::packs_root(&app.state::<AppState>().config_path);
+    download_translation_pack_with(
+        catalog_transport(),
+        DEFAULT_CATALOG_URL,
+        &id,
+        &packs_root,
+    )
+    .await
+}
+
 #[tauri::command]
 pub(crate) async fn create_profile(app: AppHandle, profile: ProfileDto) -> Result<String, String> {
     let prompt_preset = profile.prompt_preset.clone();
@@ -2159,5 +2427,688 @@ mod pack_tests {
             "missing"
         );
         assert_eq!(disk_code(&PackStatus::Stale { files: vec![] }), "stale");
+    }
+}
+
+// ---- Translation Pack catalog tests ----
+
+#[cfg(test)]
+mod translation_pack_catalog_tests {
+    use super::*;
+    use langception_core::pack_downloader::{PackBody, PackFetchError, PackResponse};
+    use serde_json::{json, Value};
+    use sha2::{Digest, Sha256};
+    use std::collections::VecDeque;
+    use std::io::{Cursor, Write};
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+
+    const CATALOG_URL: &str =
+        "https://raw.githubusercontent.com/intception-app/langception/catalog.json";
+    const ARCHIVE_URL: &str =
+        "https://raw.githubusercontent.com/intception-app/langception/game-1.0.0.zip";
+    const RESIDUE_PREFIX: &str = ".langception-";
+
+    const CHAPTER: &str =
+        "{\"en\": \"Hello there.\", \"th\": \"สวัสดี\"}\n{\"en\": \"Goodbye.\", \"th\": \"ลาก่อน\"}\n";
+
+    /// A unique temp folder per test, removed on drop. The packs root is a
+    /// folder inside it, so the residue that lands beside the packs root
+    /// lands where the test can find it.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "langception-pack-catalog-{}-{tag}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        /// The packs root, created.
+        fn packs_root(&self) -> PathBuf {
+            let root = self.0.join("translation_packs");
+            std::fs::create_dir_all(&root).unwrap();
+            root
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    // ---- a pack, as the publish step ships it ----
+
+    /// A pack's manifest for folder `id`.
+    fn manifest(id: &str) -> String {
+        format!(
+            r#"{{"id": "{id}", "name": "Game", "source_lang": "en", "target_lang": "th", "version": "1.0.0"}}"#
+        )
+    }
+
+    /// A pack's two files: the manifest for folder `id`, and one chapter.
+    fn pack_files(id: &str) -> Vec<(String, String)> {
+        vec![
+            ("pack.json".to_string(), manifest(id)),
+            ("ch-1.jsonl".to_string(), CHAPTER.to_string()),
+        ]
+    }
+
+    fn write_files(dir: &Path, files: &[(String, String)]) {
+        std::fs::create_dir_all(dir).unwrap();
+        for (name, text) in files {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+    }
+
+    /// The catalog's `files` for a pack: a SHA-256 and size pin per file.
+    fn pins(files: &[(String, String)]) -> Vec<Value> {
+        files
+            .iter()
+            .map(|(name, text)| {
+                json!({
+                    "name": name,
+                    "sha256": format!("{:x}", Sha256::digest(text.as_bytes())),
+                    "size": text.len(),
+                })
+            })
+            .collect()
+    }
+
+    /// One catalog entry pinning `files`.
+    fn entry(id: &str, name: &str, files: &[(String, String)]) -> Value {
+        json!({
+            "id": id,
+            "name": name,
+            "version": "1.0.0",
+            "url": format!("https://example.com/{id}-1.0.0.zip"),
+            "size_bytes": 400,
+            "files": pins(files),
+        })
+    }
+
+    fn catalog_of(entries: &[Value]) -> Catalog {
+        Catalog::parse(&json!({ "schema": 1, "packs": entries }).to_string()).unwrap()
+    }
+
+    /// The catalog text the scripted transports answer: pack `game`, its
+    /// archive at [`ARCHIVE_URL`].
+    fn catalog_text() -> Vec<u8> {
+        let mut game = entry("game", "Game", &pack_files("game"));
+        game["url"] = json!(ARCHIVE_URL);
+        json!({ "schema": 1, "packs": [game] }).to_string().into_bytes()
+    }
+
+    /// Pack `game`'s archive, deflated the way publishing writes it, over
+    /// the files given.
+    fn archive_of(files: &[(String, String)]) -> Vec<u8> {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (name, text) in files {
+            zip.start_file(name, options).unwrap();
+            zip.write_all(text.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    fn archive_bytes() -> Vec<u8> {
+        archive_of(&pack_files("game"))
+    }
+
+    // ---- the scripted transport ----
+
+    /// One scripted answer to a fetch.
+    enum Reply {
+        /// The source cannot be reached.
+        Unreachable(&'static str),
+        /// An HTTP answer with this status and an empty body.
+        Status(u16),
+        /// A success answer with this body.
+        Body(Vec<u8>),
+        /// A success answer that sends this body, then loses the
+        /// connection instead of ending it.
+        BodyThenError(Vec<u8>),
+    }
+
+    /// Answers each fetch from a queue of the requests the test planned, in
+    /// order. A request the test did not plan fails the test naming the
+    /// URL, which is how "no archive request was made" is asserted.
+    struct Scripted {
+        planned: Mutex<VecDeque<(&'static str, Reply)>>,
+        contacted: Mutex<Vec<String>>,
+    }
+
+    impl Scripted {
+        fn new(planned: Vec<(&'static str, Reply)>) -> Arc<Self> {
+            Arc::new(Self {
+                planned: Mutex::new(planned.into()),
+                contacted: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn contacted(&self) -> Vec<String> {
+            self.contacted.lock().unwrap().clone()
+        }
+
+        /// The transport argument the functions under test take.
+        fn as_transport(self: Arc<Self>) -> CatalogTransport {
+            Ok(self as Arc<dyn PackTransport>)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl PackTransport for Scripted {
+        async fn fetch(&self, url: &str) -> Result<PackResponse, PackFetchError> {
+            self.contacted.lock().unwrap().push(url.to_string());
+            let (expected, reply) = self
+                .planned
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| panic!("unplanned request, no reply scripted: {url}"));
+            assert_eq!(url, expected, "the request is not the one planned next");
+            Ok(match reply {
+                Reply::Unreachable(detail) => {
+                    return Err(PackFetchError {
+                        url: url.to_string(),
+                        detail: detail.to_string(),
+                    })
+                }
+                Reply::Status(status) => PackResponse {
+                    status,
+                    content_length: None,
+                    body: Box::new(Chunks(VecDeque::new())),
+                },
+                Reply::Body(bytes) => PackResponse {
+                    status: 200,
+                    content_length: Some(bytes.len() as u64),
+                    body: Box::new(Chunks(vec![bytes].into())),
+                },
+                Reply::BodyThenError(bytes) => PackResponse {
+                    status: 200,
+                    content_length: None,
+                    body: Box::new(Dropped(vec![bytes].into())),
+                },
+            })
+        }
+    }
+
+    struct Chunks(VecDeque<Vec<u8>>);
+
+    #[async_trait::async_trait]
+    impl PackBody for Chunks {
+        async fn next_chunk(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+            Ok(self.0.pop_front())
+        }
+    }
+
+    /// Bytes first, then a connection failure.
+    struct Dropped(VecDeque<Vec<u8>>);
+
+    #[async_trait::async_trait]
+    impl PackBody for Dropped {
+        async fn next_chunk(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+            match self.0.pop_front() {
+                Some(chunk) => Ok(Some(chunk)),
+                None => Err(std::io::Error::other("connection reset")),
+            }
+        }
+    }
+
+    // ---- reading the outcome ----
+
+    /// Every path under `dir`, relative to it and sorted: what a failed
+    /// download is compared before and after.
+    fn paths_under(dir: &Path) -> Vec<String> {
+        fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if entry.path().is_dir() {
+                    out.push(format!("{prefix}{name}/"));
+                    walk(&entry.path(), &format!("{prefix}{name}/"), out);
+                } else {
+                    out.push(format!("{prefix}{name}"));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(dir, "", &mut out);
+        out.sort();
+        out
+    }
+
+    /// Every residue-named path under `dir`. Empty after any download,
+    /// however it ended.
+    fn residue(dir: &Path) -> Vec<String> {
+        paths_under(dir)
+            .into_iter()
+            .filter(|path| path.split('/').any(|part| part.starts_with(RESIDUE_PREFIX)))
+            .collect()
+    }
+
+    fn ids(dto: &TranslationPackCatalogDto) -> Vec<(String, String)> {
+        dto.packs
+            .iter()
+            .map(|row| (row.id.clone(), row.state.to_string()))
+            .collect()
+    }
+
+    // ---- the row merge ----
+
+    /// A packs root with one pack in each situation a pack can be in on
+    /// disk, and the catalog that lists four of the five plus one that is
+    /// not on disk. Three packs share the name "zeta" without case, and
+    /// the one of them that is only on disk sorts after a catalog pack
+    /// and before another by id, so the order of the tie is not the order
+    /// the rows were built in.
+    fn mixed_root(scratch: &Scratch) -> (PathBuf, Catalog, Vec<PackListing>) {
+        let packs_root = scratch.packs_root();
+        write_files(&packs_root.join("agame"), &pack_files("agame"));
+        write_files(&packs_root.join("cgame"), &pack_files("cgame")[..1]);
+        std::fs::create_dir_all(packs_root.join("dgame")).unwrap();
+        std::fs::write(packs_root.join("dgame").join("pack.json"), "{ not json").unwrap();
+        write_files(
+            &packs_root.join("local-a"),
+            &[(
+                "pack.json".to_string(),
+                r#"{"id": "local-a", "name": "zeta", "exe": "local.exe"}"#.to_string(),
+            )],
+        );
+        write_files(
+            &packs_root.join("local-b"),
+            &[("pack.json".to_string(), r#"{"id": "local-b", "name": "Zeta"}"#.to_string())],
+        );
+        let mut other = entry("bgame", "zeta", &pack_files("bgame"));
+        other["exe"] = json!("bgame.exe");
+        other["source_lang"] = json!("en");
+        let catalog = catalog_of(&[
+            entry("agame", "Alpha", &pack_files("agame")),
+            entry("cgame", "alpha", &pack_files("cgame")),
+            entry("dgame", "Broken", &pack_files("dgame")),
+            other,
+            entry("zgame", "zeta", &pack_files("zgame")),
+        ]);
+        let disk = discover(&packs_root);
+        (packs_root, catalog, disk)
+    }
+
+    #[test]
+    fn rows_merge_the_catalog_and_the_disk_sorted_by_name_without_case_then_id() {
+        let scratch = Scratch::new("rows");
+        let (packs_root, catalog, disk) = mixed_root(&scratch);
+
+        let rows = translation_pack_rows(Some(&catalog), &disk, &packs_root);
+
+        let shown: Vec<(&str, &str, &str)> = rows
+            .iter()
+            .map(|row| (row.name.as_str(), row.id.as_str(), row.state))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("Alpha", "agame", "current"),
+                ("alpha", "cgame", "update"),
+                ("Broken", "dgame", "update"),
+                ("zeta", "bgame", "not-installed"),
+                ("zeta", "local-a", "local"),
+                ("Zeta", "local-b", "local"),
+                ("zeta", "zgame", "not-installed"),
+            ]
+        );
+        let row = |id: &str| rows.iter().find(|row| row.id == id).unwrap();
+        // A catalog row carries the catalog's version and size.
+        assert_eq!((row("agame").version.as_str(), row("agame").size_bytes), ("1.0.0", 400));
+        assert_eq!(row("bgame").exe.as_deref(), Some("bgame.exe"));
+        assert_eq!(row("agame").error, None, "a pack that loads has nothing to say");
+        // A pack on disk that cannot load carries discover's reason.
+        let error = row("dgame").error.as_deref().unwrap();
+        assert!(error.contains("pack.json") && error.contains("invalid JSON"), "{error}");
+        // A local row has no catalog behind it.
+        let local = row("local-a");
+        assert_eq!((local.version.as_str(), local.size_bytes, local.error.as_deref()), ("", 0, None));
+        assert_eq!(local.exe.as_deref(), Some("local.exe"));
+    }
+
+    #[test]
+    fn without_a_catalog_every_pack_on_disk_is_local() {
+        let scratch = Scratch::new("rows-no-catalog");
+        let (packs_root, _catalog, disk) = mixed_root(&scratch);
+
+        let rows = translation_pack_rows(None, &disk, &packs_root);
+
+        let shown: Vec<(&str, &str, &str)> = rows
+            .iter()
+            .map(|row| (row.name.as_str(), row.id.as_str(), row.state))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("dgame", "dgame", "local"),
+                ("Game", "agame", "local"),
+                ("Game", "cgame", "local"),
+                ("zeta", "local-a", "local"),
+                ("Zeta", "local-b", "local"),
+            ]
+        );
+        // The broken pack's reason rides along.
+        let dgame = rows.iter().find(|row| row.id == "dgame").unwrap();
+        assert!(dgame.error.as_deref().unwrap().contains("invalid JSON"));
+    }
+
+    #[test]
+    fn the_wire_shape_is_camel_case_with_kebab_state_spellings() {
+        let dto = TranslationPackCatalogDto {
+            catalog_error: Some("the source answered HTTP 404".to_string()),
+            packs: vec![TranslationPackRowDto {
+                id: "game".to_string(),
+                name: "Game".to_string(),
+                version: "1.0.0".to_string(),
+                exe: Some("game.exe".to_string()),
+                size_bytes: 400,
+                state: "not-installed",
+                error: None,
+            }],
+        };
+        assert_eq!(
+            serde_json::to_value(&dto).unwrap(),
+            json!({
+                "catalogError": "the source answered HTTP 404",
+                "packs": [{
+                    "id": "game",
+                    "name": "Game",
+                    "version": "1.0.0",
+                    "exe": "game.exe",
+                    "sizeBytes": 400,
+                    "state": "not-installed",
+                    "error": null,
+                }],
+            })
+        );
+        for (state, spelling) in [
+            (InstalledState::NotInstalled, "not-installed"),
+            (InstalledState::Current, "current"),
+            (InstalledState::Update, "update"),
+        ] {
+            assert_eq!(installed_state_code(state), spelling);
+        }
+    }
+
+    // ---- the listing ----
+
+    #[tokio::test]
+    async fn the_listing_shows_each_catalog_pack_with_its_state_and_the_packs_only_on_disk() {
+        let scratch = Scratch::new("listing");
+        let packs_root = scratch.packs_root();
+        write_files(&packs_root.join("game"), &pack_files("game"));
+        write_files(
+            &packs_root.join("local-a"),
+            &[(
+                "pack.json".to_string(),
+                r#"{"id": "local-a", "name": "Pack on disk"}"#.to_string(),
+            )],
+        );
+        let text = json!({
+            "schema": 1,
+            "packs": [entry("game", "Game", &pack_files("game")), entry("other", "Other", &pack_files("other"))],
+        })
+        .to_string();
+        let transport = Scripted::new(vec![(CATALOG_URL, Reply::Body(text.into_bytes()))]);
+        let asked = transport.clone();
+
+        let dto = translation_pack_catalog_with(transport.as_transport(), CATALOG_URL, &packs_root)
+            .await;
+
+        assert_eq!(dto.catalog_error, None);
+        assert_eq!(
+            ids(&dto),
+            [
+                ("game".to_string(), "current".to_string()),
+                ("other".to_string(), "not-installed".to_string()),
+                ("local-a".to_string(), "local".to_string()),
+            ]
+        );
+        assert_eq!(asked.contacted(), [CATALOG_URL]);
+    }
+
+    #[tokio::test]
+    async fn a_list_that_cannot_be_read_is_reported_and_the_packs_on_disk_still_show() {
+        let scratch = Scratch::new("listing-unreachable");
+        let packs_root = scratch.packs_root();
+        write_files(&packs_root.join("local-a"), &pack_files("local-a"));
+
+        // A source that cannot be reached.
+        let transport = Scripted::new(vec![(CATALOG_URL, Reply::Unreachable("dns error"))]);
+        let dto = translation_pack_catalog_with(transport.as_transport(), CATALOG_URL, &packs_root)
+            .await;
+        assert_eq!(
+            dto.catalog_error.as_deref(),
+            Some("cannot reach the pack list: dns error")
+        );
+        assert_eq!(ids(&dto), [("local-a".to_string(), "local".to_string())]);
+
+        // A transport that cannot be built.
+        let dto = translation_pack_catalog_with(
+            Err("cannot reach the pack list: no client".to_string()),
+            CATALOG_URL,
+            &packs_root,
+        )
+        .await;
+        assert_eq!(
+            dto.catalog_error.as_deref(),
+            Some("cannot reach the pack list: no client")
+        );
+        assert_eq!(ids(&dto), [("local-a".to_string(), "local".to_string())]);
+
+        // A list written for another format.
+        let transport = Scripted::new(vec![(
+            CATALOG_URL,
+            Reply::Body(br#"{"schema": 2, "packs": []}"#.to_vec()),
+        )]);
+        let dto = translation_pack_catalog_with(transport.as_transport(), CATALOG_URL, &packs_root)
+            .await;
+        let error = dto.catalog_error.as_deref().unwrap();
+        assert!(error.contains("format 2") && error.contains("Update Langception"), "{error}");
+        assert_eq!(ids(&dto), [("local-a".to_string(), "local".to_string())]);
+    }
+
+    // ---- the download ----
+
+    #[tokio::test]
+    async fn a_download_needs_the_list_first() {
+        let scratch = Scratch::new("download-no-list");
+        let packs_root = scratch.packs_root();
+        let transport = Scripted::new(vec![(CATALOG_URL, Reply::Unreachable("dns error"))]);
+        let asked = transport.clone();
+
+        let error = download_translation_pack_with(
+            transport.as_transport(),
+            CATALOG_URL,
+            "game",
+            &packs_root,
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(error, "cannot reach the pack list: dns error");
+        assert_eq!(asked.contacted(), [CATALOG_URL]);
+        assert!(paths_under(&scratch.0) == ["translation_packs/"], "{:?}", paths_under(&scratch.0));
+    }
+
+    #[tokio::test]
+    async fn a_download_of_an_id_not_in_the_list_fails_and_fetches_no_archive() {
+        let scratch = Scratch::new("download-unknown-id");
+        let packs_root = scratch.packs_root();
+        // Only the catalog is planned: a second request fails the test.
+        let transport = Scripted::new(vec![(CATALOG_URL, Reply::Body(catalog_text()))]);
+        let asked = transport.clone();
+
+        let error = download_translation_pack_with(
+            transport.as_transport(),
+            CATALOG_URL,
+            "no-such-pack",
+            &packs_root,
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(
+            error,
+            "no-such-pack is not in the pack list. Refresh the list and try again."
+        );
+        assert_eq!(asked.contacted(), [CATALOG_URL]);
+        assert_eq!(paths_under(&scratch.0), ["translation_packs/"]);
+    }
+
+    #[tokio::test]
+    async fn a_download_lands_the_pack_reads_current_and_leaves_no_residue() {
+        let scratch = Scratch::new("download-lands");
+        let packs_root = scratch.packs_root();
+        // What a crashed earlier run left beside the packs root. The
+        // download sweeps it before it names its own temp.
+        let stale = scratch
+            .0
+            .join(format!("{RESIDUE_PREFIX}pack-game-download-1-1"));
+        std::fs::write(&stale, "half an archive").unwrap();
+
+        async fn download(packs_root: &Path) -> (Result<TranslationPackCatalogDto, String>, Vec<String>) {
+            let transport = Scripted::new(vec![
+                (CATALOG_URL, Reply::Body(catalog_text())),
+                (ARCHIVE_URL, Reply::Body(archive_bytes())),
+            ]);
+            let asked = transport.clone();
+            let dto = download_translation_pack_with(
+                transport.as_transport(),
+                CATALOG_URL,
+                "game",
+                packs_root,
+            )
+            .await;
+            (dto, asked.contacted())
+        }
+
+        let (dto, contacted) = download(&packs_root).await;
+        let dto = dto.unwrap();
+        assert_eq!(dto.catalog_error, None);
+        assert_eq!(
+            ids(&dto),
+            [("game".to_string(), "current".to_string())]
+        );
+        assert_eq!(contacted, [CATALOG_URL, ARCHIVE_URL]);
+        for (name, text) in pack_files("game") {
+            assert_eq!(
+                std::fs::read_to_string(packs_root.join("game").join(&name)).unwrap(),
+                text,
+                "{name} lands as pinned"
+            );
+        }
+        let listings = discover(&packs_root);
+        assert_eq!(listings.len(), 1, "the Profiles tab lists exactly this pack");
+        assert_eq!(listings[0].id, "game");
+        assert_eq!(listings[0].error, None, "and lists it without a warning");
+        assert!(residue(&scratch.0).is_empty(), "{:?}", residue(&scratch.0));
+        assert!(!stale.exists(), "a crashed run's residue is swept");
+
+        // A second download of the same pack lands the same files.
+        let (again, _) = download(&packs_root).await;
+        assert_eq!(
+            ids(&again.unwrap()),
+            [("game".to_string(), "current".to_string())]
+        );
+        assert!(residue(&scratch.0).is_empty(), "{:?}", residue(&scratch.0));
+    }
+
+    #[tokio::test]
+    async fn a_download_whose_archive_is_missing_fails_and_changes_nothing() {
+        let scratch = Scratch::new("download-404");
+        let packs_root = scratch.packs_root();
+        write_files(&packs_root.join("local-a"), &pack_files("local-a"));
+        let before = paths_under(&scratch.0);
+        let transport = Scripted::new(vec![
+            (CATALOG_URL, Reply::Body(catalog_text())),
+            (ARCHIVE_URL, Reply::Status(404)),
+        ]);
+
+        let error = download_translation_pack_with(
+            transport.as_transport(),
+            CATALOG_URL,
+            "game",
+            &packs_root,
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(error, "the source answered HTTP 404");
+        assert_eq!(paths_under(&scratch.0), before, "a failed download changes nothing");
+        assert!(!packs_root.join("game").exists());
+    }
+
+    /// A transfer that dies mid-stream has already written part of the
+    /// archive to the temp. That partial file must not outlive the
+    /// command.
+    #[tokio::test]
+    async fn a_download_cut_short_fails_and_leaves_no_temp() {
+        let scratch = Scratch::new("download-cut-short");
+        let packs_root = scratch.packs_root();
+        let before = paths_under(&scratch.0);
+        let transport = Scripted::new(vec![
+            (CATALOG_URL, Reply::Body(catalog_text())),
+            (ARCHIVE_URL, Reply::BodyThenError(archive_bytes())),
+        ]);
+
+        let error = download_translation_pack_with(
+            transport.as_transport(),
+            CATALOG_URL,
+            "game",
+            &packs_root,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            error.contains("the transfer failed mid-stream"),
+            "{error}"
+        );
+        assert_eq!(
+            paths_under(&scratch.0),
+            before,
+            "the partial archive does not stay"
+        );
+        assert!(!packs_root.join("game").exists());
+    }
+
+    #[tokio::test]
+    async fn a_download_whose_archive_fails_its_pins_fails_and_leaves_no_temp() {
+        let scratch = Scratch::new("download-bad-pins");
+        let packs_root = scratch.packs_root();
+        write_files(&packs_root.join("game"), &pack_files("game"));
+        let edited = [("pack.json".to_string(), manifest("game"))];
+        let before = paths_under(&scratch.0);
+        // An archive without the chapter: the install rejects it whole.
+        let transport = Scripted::new(vec![
+            (CATALOG_URL, Reply::Body(catalog_text())),
+            (ARCHIVE_URL, Reply::Body(archive_of(&edited))),
+        ]);
+
+        let error = download_translation_pack_with(
+            transport.as_transport(),
+            CATALOG_URL,
+            "game",
+            &packs_root,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.contains("ch-1.jsonl"), "the message names the missing file: {error}");
+        assert_eq!(paths_under(&scratch.0), before, "a failed install changes nothing");
+        assert!(residue(&scratch.0).is_empty(), "{:?}", residue(&scratch.0));
     }
 }

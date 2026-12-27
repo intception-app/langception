@@ -35,6 +35,11 @@ dirs = "6"
 # observable without a real display.
 [dev-dependencies]
 tauri = { version = "2", features = ["test"] }
+# The pack catalog tests build a published pack's archive and the SHA-256
+# pins its catalog entry carries. Both are already in the tree through
+# langception-core.
+sha2 = "0.10"
+zip = { version = "9.8", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

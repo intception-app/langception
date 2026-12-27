@@ -579,6 +579,8 @@ pub fn run() {
             crate::settings::open_language_pack_settings,
             crate::settings::list_translation_packs,
             crate::settings::open_translation_packs_folder,
+            crate::settings::get_translation_pack_catalog,
+            crate::settings::download_translation_pack,
             crate::settings::get_about,
             crate::settings::get_engines,
             crate::settings::set_engines,

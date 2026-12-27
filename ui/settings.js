@@ -75,12 +75,7 @@ for (const tab of document.querySelectorAll(".tab")) {
       }
       if (!translationPacksLoaded) {
         translationPacksLoaded = true;
-        loadTranslationPacks()
-          .then(() => {
-            renderProfilePackOptions();
-            renderProfileChapterOptions();
-          })
-          .catch((e) => toast(String(e), "error"));
+        loadTranslationPacks().catch((e) => toast(String(e), "error"));
       }
     }
     // The Engines tab loads the engine settings the first time it is opened
@@ -1479,6 +1474,8 @@ async function loadRunningApps(force = false) {
 async function loadTranslationPacks() {
   const packs = await invoke("list_translation_packs");
   translationPacks = Array.isArray(packs) ? packs : [];
+  renderProfilePackOptions();
+  renderProfileChapterOptions();
 }
 
 function renderExeOptions() {
@@ -1840,21 +1837,14 @@ document.getElementById("profile-packs-folder").addEventListener("click", async 
   try {
     await invoke("open_translation_packs_folder");
     await loadTranslationPacks();
-    renderProfilePackOptions();
-    renderProfileChapterOptions();
   } catch (e) {
     toast(String(e), "error");
   }
 });
 
-// The pack list loads once per Settings page (translation-packs ticket 05),
-// and a pack can land in the folder afterwards, so the ↻ beside the pack
-// select reads the folder again.
 document.getElementById("profile-packs-refresh").addEventListener("click", async () => {
   try {
     await loadTranslationPacks();
-    renderProfilePackOptions();
-    renderProfileChapterOptions();
     toast(t("settings.profiles.packs_refreshed"));
   } catch (e) {
     toast(String(e), "error");

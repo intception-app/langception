@@ -427,9 +427,6 @@ function textSpan(text) {
   return span;
 }
 
-// Adjust Mode has three entry points (the header button, the banner's
-// Done, and the full-screen view's Exclude Area button — entering Adjust
-// Mode is how a block gets excluded); they all run the same invoke.
 async function toggleAdjust() {
   await invoke("toggle_adjust_mode");
   renderStatus(await invoke("get_status"));

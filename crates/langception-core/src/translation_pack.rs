@@ -33,7 +33,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use unicode_normalization::UnicodeNormalization;
 
 /// The pack manifest, `pack.json`. `source_lang` guards a Profile bound to
 /// another Source Language and `chapters` titles the chapter picker; `exe`,
@@ -638,16 +637,19 @@ fn normalize(text: &str) -> (String, FinalPunct) {
     (body(text), final_punct(text))
 }
 
-/// The comparable body of a line: NFKC, lowercased, look-alikes folded to
-/// Latin ([`fold_lookalike`]), and every run of characters outside `a-z`
-/// and `0-9` collapsed to one space, trimmed. Spacing, line breaks, quotes,
-/// dashes and every other mark vanish here, which is what makes an OCR'd
-/// line equal the pack's clean one; NFKC first, so full-width letters and
-/// ligatures (`ﬁ`) land on their ASCII spelling.
+/// The comparable body of a line: NFKD with the Latin diacritical marks
+/// stripped and lowercased (`crate::glossary::fold` — the OCR reads ŵ as
+/// w, so a mark the screen carried and the capture dropped cannot hide a
+/// match), look-alikes folded to Latin ([`fold_lookalike`]), and every run
+/// of characters outside `a-z` and `0-9` collapsed to one space, trimmed.
+/// Spacing, line breaks, quotes, dashes and every other mark vanish here,
+/// which is what makes an OCR'd line equal the pack's clean one; the NFKD
+/// still lands full-width letters and ligatures (`ﬁ`) on their ASCII
+/// spelling.
 fn body(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut pending_space = false;
-    for ch in text.nfkc().flat_map(char::to_lowercase) {
+    for ch in crate::glossary::fold(text).chars() {
         let ch = fold_lookalike(ch);
         if ch.is_ascii_alphanumeric() {
             if pending_space && !out.is_empty() {

@@ -32,9 +32,11 @@ zip = { version = "9.8", default-features = false, features = ["deflate"] }
 # 03): downloads are core-owned, not window-owned, so they must outlive
 # any subscriber that started them.
 tokio = { version = "1", features = ["sync", "process", "io-util", "time", "macros", "rt"] }
-# Translation Packs (translation-packs ticket 01, ADR-0009): NFKC runs first
-# in the lookup's normalization, so a full-width letter or a ligature read
-# off the screen lands on the pack line's ASCII spelling.
+# Translation Packs (translation-packs ticket 01, ADR-0009): NFKD with the
+# Latin combining marks stripped (glossary::fold) runs first in the
+# lookup's normalization, so a full-width letter or a ligature read off the
+# screen lands on the pack line's ASCII spelling, and a diacritic the OCR
+# drops (ŵ read as w) cannot hide a match.
 unicode-normalization = "0.1"
 
 [dev-dependencies]

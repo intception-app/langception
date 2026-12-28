@@ -1,14 +1,34 @@
 //! Glossary: a user-defined mapping from a source-language term to a fixed
 //! Thai translation that takes precedence over Translate Engine output.
 //!
-//! Matching rule (spec): trimmed, case-insensitive, **whole-block exact
-//! match** short-circuits the engine entirely. Sub-sentence replacement is
-//! explicitly out of scope (cross-script replacement is unreliable).
+//! Matching rule (spec): trimmed, case-insensitive, Latin diacritics folded
+//! to their base letter ([`fold`] — the OCR reads `ŵ` as `w`), **whole-block
+//! exact match** short-circuits the engine entirely. Sub-sentence
+//! replacement is explicitly out of scope (cross-script replacement is
+//! unreliable).
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use unicode_normalization::UnicodeNormalization;
 
-/// Whether `needle` (lowercased) occurs in `haystack` (lowercased chars) at
+/// The text every comparison in this module runs — the Translation Pack's
+/// line lookup shares it — so neither side of a match can be normalized
+/// better than the other: NFKD, every Latin combining diacritical mark
+/// (U+0300..=U+036F) stripped, lowercased. The OCR reads a circumflexed
+/// Latin letter as its base letter (the screen says "Glyndŵr", the capture
+/// arrives as "GlyndWr"), so a mark the screen carried and the capture
+/// dropped must not hide a match. The strip is deliberately only the Latin
+/// range: Thai vowel and tone marks and the Japanese combining voiced /
+/// semi-voiced marks (U+3099/U+309A) sit outside it, so Thai and Japanese
+/// terms keep matching exactly as before.
+pub(crate) fn fold(text: &str) -> String {
+    text.nfkd()
+        .filter(|ch| !('\u{300}'..='\u{36f}').contains(ch))
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Whether `needle` (folded) occurs in `haystack` (folded chars) at
 /// a word edge — the injection rule of [`Glossary::relevant_entries`]. A
 /// match glued to an ASCII letter/digit/underscore is inside a different
 /// word and does not count; anything else (space, punctuation, start/end,
@@ -44,34 +64,30 @@ pub struct MergeStats {
 }
 
 impl Glossary {
-    /// Whole-block lookup: `block_text` is trimmed and compared
-    /// case-insensitively against every term (also trimmed).
+    /// Whole-block lookup: `block_text` is trimmed and compared through
+    /// [`fold`] against every term (also trimmed).
     pub fn lookup(&self, block_text: &str) -> Option<String> {
-        let text = block_text.trim();
+        let text = fold(block_text.trim());
         if text.is_empty() {
             return None;
         }
         self.0
             .iter()
             .filter(|(term, _)| !term.trim().is_empty())
-            .find(|(term, _)| term.trim().eq_ignore_ascii_case(text))
+            .find(|(term, _)| fold(term.trim()) == text)
             .map(|(_, thai)| thai.clone())
     }
 
     /// Whether `term` collides with an existing entry under the lookup rule
-    /// (trimmed, case-insensitive) — the check every editor/import path runs
+    /// (trimmed, folded) — the check every editor/import path runs
     /// so the map never holds two entries that match the same block text.
     pub fn has_term_ci(&self, term: &str) -> bool {
-        let wanted = term.trim().to_string();
-        !wanted.is_empty()
-            && self
-                .0
-                .keys()
-                .any(|key| key.trim().eq_ignore_ascii_case(&wanted))
+        let wanted = fold(term.trim());
+        !wanted.is_empty() && self.0.keys().any(|key| fold(key.trim()) == wanted)
     }
 
     /// The entries whose source term occurs anywhere in `block_text`
-    /// (trimmed, case-insensitive) — the LLM prompt injection set (ticket
+    /// (trimmed, folded) — the LLM prompt injection set (ticket
     /// 11): when an LLM engine translates the block, these ride in the
     /// prompt so in-sentence names come back per the Glossary even though
     /// the block is not an exact match (whole-block matches never reach
@@ -86,12 +102,12 @@ impl Glossary {
     /// characters are morphemes, there are no spaces to bound with, and a
     /// substring hit is the word.
     pub fn relevant_entries(&self, block_text: &str) -> Vec<(String, String)> {
-        let haystack: Vec<char> = block_text.to_lowercase().chars().collect();
+        let haystack: Vec<char> = fold(block_text).chars().collect();
         self.0
             .iter()
             .filter(|(term, _)| {
                 let term = term.trim();
-                !term.is_empty() && contains_at_word_edge(&haystack, &term.to_lowercase())
+                !term.is_empty() && contains_at_word_edge(&haystack, &fold(term))
             })
             .map(|(term, thai)| (term.trim().to_string(), thai.clone()))
             .collect()
@@ -118,9 +134,11 @@ impl Glossary {
         if term.is_empty() || thai.is_empty() {
             return false;
         }
-        // Case-insensitive hits normalize onto the existing key, so lookup
-        // ("VERTIN" matches "Vertin") always finds exactly one entry.
-        let key = match self.0.iter().find(|(key, _)| key.trim().eq_ignore_ascii_case(term)) {
+        // Case- and diacritic-insensitive hits normalize onto the existing
+        // key, so lookup ("VERTIN" matches "Vertin", "GlyndWr" matches
+        // "Glyndŵr") always finds exactly one entry.
+        let folded = fold(term);
+        let key = match self.0.iter().find(|(key, _)| fold(key.trim()) == folded) {
             Some((key, _)) => key.clone(),
             None => term.to_string(),
         };

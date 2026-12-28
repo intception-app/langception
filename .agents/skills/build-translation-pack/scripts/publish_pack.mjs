@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Publish a Langception Translation Pack: one zip and one catalog entry under
-// translation-pack-releases/ at the repo root.
+// translation-pack-releases/ in the repository that holds the pack folder
+// (a clone of intception-app/translation-packs).
 //   node publish_pack.mjs <pack-folder> [--dry-run]
 // Exit 1 when nothing was published. --dry-run prints the report and writes nothing.
 import fs from "node:fs";
@@ -28,11 +29,16 @@ const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const check = spawnSync(process.execPath, [path.join(scriptDir, "validate_pack.mjs"), dir], { stdio: "inherit" });
 if (check.status !== 0) fail(`validate_pack.mjs did not pass (exit ${check.status ?? check.error?.code})`);
 
-// ---- the repo root, from the script's own place and never the working directory ----
-let root = scriptDir;
+// ---- the repo root, from the pack folder: a pack publishes into the repository that holds it ----
+let root = dir;
 while (!fs.existsSync(path.join(root, ".git"))) {
-  if (path.dirname(root) === root) fail(`${scriptDir} is not inside a git repository`);
+  if (path.dirname(root) === root) fail(`${dir} is not inside a git repository. A pack publishes into a clone of intception-app/translation-packs that holds its folder.`);
   root = path.dirname(root);
+}
+// The working folders live in the app repository, but a pack published there
+// lands in a catalog the app never reads; its catalog moved to its own repo.
+if (fs.existsSync(path.join(root, "src-tauri", "tauri.conf.json"))) {
+  fail(`${root} is the Langception app repository. Put the pack folder in a clone of intception-app/translation-packs and publish from there.`);
 }
 const releases = path.join(root, "translation-pack-releases");
 const catalogPath = path.join(releases, "catalog.json");
@@ -134,7 +140,7 @@ const entry = {
   version,
   ...(typeof manifest.exe === "string" ? { exe: manifest.exe } : {}),
   ...(typeof manifest.source_lang === "string" ? { source_lang: manifest.source_lang } : {}),
-  url: `https://raw.githubusercontent.com/intception-app/langception/main/translation-pack-releases/${zipName}`,
+  url: `https://raw.githubusercontent.com/intception-app/translation-packs/main/translation-pack-releases/${zipName}`,
   size_bytes: zipBytes.length,
   files: pins,
 };
@@ -210,6 +216,7 @@ console.log(`catalog ${rel(catalogPath)}: ${count(catalog.packs.length, "pack")}
 for (const p of toDelete) console.log(`${dryRun ? "would delete" : "deleted"} ${rel(p)}`);
 if (dryRun) console.log("dry run: nothing written");
 else {
-  console.log(`git add translation-pack-releases && git commit -m "translation-pack-releases: ${id} ${version}"`);
-  console.log("git push");
+  console.log(`repo ${root.split(path.sep).join("/")}`);
+  console.log(`git -C "${root}" add translation-pack-releases && git -C "${root}" commit -m "translation-pack-releases: ${id} ${version}"`);
+  console.log(`git -C "${root}" push`);
 }

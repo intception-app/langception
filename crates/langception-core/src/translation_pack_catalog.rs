@@ -1,13 +1,13 @@
-//! Translation Pack catalog: the list of packs this repo publishes, and
-//! the download that lands one of them in the packs folder.
+//! Translation Pack catalog: the list of packs the pack repository
+//! publishes, and the download that lands one of them in the packs folder.
 //!
 //! A Translation Pack is data the app only reads, and a pack changes with
 //! every game chapter, so the list is not shipped with the app the way the
 //! Model Pack manifest is (ADR-0008: a release must test the models it
 //! ships). It is fetched when the user opens the Translation Packs tab,
-//! from this repo's `main` branch over raw.githubusercontent.com, the route
-//! the update check already reads. Publishing a pack is a commit and a
-//! push; no app release is involved.
+//! from the pack repository's `main` branch over raw.githubusercontent.com,
+//! the route the update check reads `latest.json` from. Publishing a pack
+//! is a commit and a push there; no app release is involved.
 //!
 //! The pieces and their contracts:
 //!
@@ -47,11 +47,12 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::time::Duration;
 
-/// Where the published packs are listed: this repo's `main` branch over
+/// Where the published packs are listed: the pack repository's `main`
+/// branch (github.com/intception-app/translation-packs) over
 /// raw.githubusercontent.com, the route the update check reads
 /// `latest.json` from.
 pub const DEFAULT_CATALOG_URL: &str =
-    "https://raw.githubusercontent.com/intception-app/langception/main/translation-pack-releases/catalog.json";
+    "https://raw.githubusercontent.com/intception-app/translation-packs/main/translation-pack-releases/catalog.json";
 
 /// The catalog format this build understands (the file's `schema`). A file
 /// written for another number is a catalog this build must not guess at;

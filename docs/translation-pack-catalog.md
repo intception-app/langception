@@ -1,13 +1,13 @@
 # Translation Pack catalog
 
-How the app learns which Translation Packs exist, and how you publish one. **Decision (maintainer, 2026-12-28):** the catalog and the pack zips are files in the app's public GitHub repository, on `main`, and the app reads them through their raw URLs. This is the route `latest.json` uses. See [update-check-endpoint.md](update-check-endpoint.md). ADR-0010 in `docs/adr/` holds the reasons for the design.
+How the app learns which Translation Packs exist, and how you publish one. **Decision (maintainer, 2026-12-28):** the catalog and the pack zips are files in their own public GitHub repository, [intception-app/translation-packs](https://github.com/intception-app/translation-packs), on `main`, and the app reads them through their raw URLs. This is the route `latest.json` uses. See [update-check-endpoint.md](update-check-endpoint.md). ADR-0011 in `docs/adr/` holds the reasons for the design.
 
 ## The catalog file
 
 The client contract is one file:
 
 ```
-https://raw.githubusercontent.com/intception-app/langception/main/translation-pack-releases/catalog.json
+https://raw.githubusercontent.com/intception-app/translation-packs/main/translation-pack-releases/catalog.json
 ```
 
 A `GET` over HTTPS returns `200` with `content-type: application/json`, with no authentication:
@@ -22,7 +22,7 @@ A `GET` over HTTPS returns `200` with `content-type: application/json`, with no 
       "version": "1.0.0",
       "exe": "reverse1999.exe",
       "source_lang": "en",
-      "url": "https://raw.githubusercontent.com/intception-app/langception/main/translation-pack-releases/reverse-1999-1.0.0.zip",
+      "url": "https://raw.githubusercontent.com/intception-app/translation-packs/main/translation-pack-releases/reverse-1999-1.0.0.zip",
       "size_bytes": 299604,
       "files": [
         { "name": "ch-14.jsonl", "sha256": "ad159a141953dc145fa8558926140265696310b29da69d088ae70f62d453d2a5", "size": 956693 },
@@ -70,23 +70,23 @@ When the catalog cannot be read, the tab says so and lists the packs on the devi
 
 ## Publish a pack
 
-You need a pack folder that passes `validate_pack.mjs`, with a `version` in its `pack.json`. The `build-translation-pack` skill in `.agents/skills/` builds and validates a pack.
+You need a pack folder that passes `validate_pack.mjs`, with a `version` in its `pack.json`. The `build-translation-pack` skill in `.agents/skills/` builds and validates a pack. The pack publishes into a clone of [intception-app/translation-packs](https://github.com/intception-app/translation-packs), so the pack folder must live inside that clone. The working copy in the app repository's `translation_packs/` is not where a publish runs.
 
 1. Run the publish script with the pack folder as its argument:
 
    ```
-   node .agents/skills/build-translation-pack/scripts/publish_pack.mjs translation_packs/<id>
+   node .agents/skills/build-translation-pack/scripts/publish_pack.mjs <pack-folder-in-the-packs-clone>
    ```
 
    Add `--dry-run` to see the report without writing anything.
 
 2. Read the report. It lists the id, the version, the file count, the sizes, and the SHA-256 of the zip.
 
-3. Commit the folder and push. The script prints both commands with the id and the version filled in:
+3. Commit and push in the packs repository. The script prints the commands with the id and the version filled in:
 
    ```
-   git add translation-pack-releases && git commit -m "translation-pack-releases: <id> <version>"
-   git push
+   git -C "<packs-clone>" add translation-pack-releases && git -C "<packs-clone>" commit -m "translation-pack-releases: <id> <version>"
+   git -C "<packs-clone>" push
    ```
 
 4. Wait five minutes for the raw cache, then open Settings → **Translation Packs** and click the **↻** button.
@@ -105,32 +105,25 @@ The script refuses the pack when any of these is true:
 - The folder holds a subfolder, a dotfile, a file name with a path separator, or no file named `pack.json`.
 - The version is lower than the one already in the catalog.
 - The version is already in the catalog with different file hashes. Raise the version.
+- The pack folder is not inside a git repository, or the repository it is in is the Langception app repository. A pack publishes into a clone of the packs repository.
 
 ## Verify a publish
 
-1. Run the offline check. It reads the committed catalog, installs every committed zip through the app's installer into a temporary folder, and loads each pack. CI runs it on every push:
+1. Check that the catalog is served:
 
    ```
-   cargo test -p langception-core --test translation_pack_catalog_tests
-   ```
-
-   A missing catalog, a missing zip, or a byte that differs from a pin fails it, and the message names the pack.
-
-2. Check that the catalog is served:
-
-   ```
-   curl -sI https://raw.githubusercontent.com/intception-app/langception/main/translation-pack-releases/catalog.json
+   curl -sI https://raw.githubusercontent.com/intception-app/translation-packs/main/translation-pack-releases/catalog.json
    ```
 
    The status is `200`.
 
-3. Run the real round trip. The test reads the catalog over HTTP, downloads the first pack, installs it into a temporary folder, and loads it. It is skipped unless the variable is set:
+2. Run the real round trip. The test reads the catalog over HTTP, downloads every pack it lists, installs each into a temporary folder through the app's installer, and loads each. A missing catalog, a broken zip, or a byte that differs from a pin fails it, and the message names the pack:
 
    ```
-   CARGO_TARGET_DIR=target-qa-packs LANGCEPTION_CATALOG_URL=https://raw.githubusercontent.com/intception-app/langception/main/translation-pack-releases/catalog.json cargo test -p langception-core real_catalog_round_trip -- --ignored --nocapture
+   CARGO_TARGET_DIR=target-qa-packs LANGCEPTION_CATALOG_URL=https://raw.githubusercontent.com/intception-app/translation-packs/main/translation-pack-releases/catalog.json cargo test -p langception-core real_catalog_round_trip -- --ignored --nocapture
    ```
 
-   To run it before a push, serve `translation-pack-releases/` on localhost and set `LANGCEPTION_CATALOG_URL` to that catalog and `LANGCEPTION_ARCHIVE_BASE_URL` to the same base URL. The test writes nothing to the packs folder beside `config.toml`.
+3. To run the round trip before the push, serve `translation-pack-releases/` on localhost and set `LANGCEPTION_CATALOG_URL` to that catalog and `LANGCEPTION_ARCHIVE_BASE_URL` to the same base URL. The test writes nothing to the packs folder beside `config.toml`.
 
 ## Move the hosting
 

@@ -1,6 +1,6 @@
 ---
 name: build-translation-pack
-description: Build a Langception Translation Pack, the pre-translated EN to TH dialogue lines the app looks up by OCR text, for one game. Pulls the transcript from its source, cleans it, locks the pack Glossary and cast, translates in story order, and writes pack.json + glossary.json + one JSONL per chapter that passes scripts/validate_pack.mjs. Publishes a finished pack to the repo's catalog with scripts/publish_pack.mjs. Use whenever the user asks to dig out, extract, scrape, pre-translate or rebuild game dialog for Langception, add a chapter or a game to an existing pack, or publish one, even when they do not say "pack".
+description: Build a Langception Translation Pack, the pre-translated EN to TH dialogue lines the app looks up by OCR text, for one game. Pulls the transcript from its source, cleans it, locks the pack Glossary and cast, translates in story order, and writes pack.json + glossary.json + one JSONL per chapter that passes scripts/validate_pack.mjs. Publishes a finished pack to the pack repository's catalog (github.com/intception-app/translation-packs) with scripts/publish_pack.mjs. Use whenever the user asks to dig out, extract, scrape, pre-translate or rebuild game dialog for Langception, add a chapter or a game to an existing pack, or publish one, even when they do not say "pack".
 ---
 
 # Build a translation pack
@@ -132,15 +132,17 @@ Lines extracted, lines translated, Glossary entries, cast, homoglyphs folded, va
 
 ### 7. Publish
 
+The pack publishes into [intception-app/translation-packs](https://github.com/intception-app/translation-packs), the repository the app downloads packs from. The pack folder must live inside a clone of it, so the working copy in the app repository's `translation_packs/` is not where a publish runs. Copy the finished pack folder into the clone, then:
+
 ```
-node .agents/skills/build-translation-pack/scripts/publish_pack.mjs <pack-folder>
+node <path-to-langception>/.agents/skills/build-translation-pack/scripts/publish_pack.mjs <pack-folder-in-the-packs-clone>
 ```
 
-The script runs the validator again and stops on an error. It writes `translation-pack-releases/<id>-<version>.zip` at the repo root. It adds the pack's entry to `translation-pack-releases/catalog.json` with the SHA-256 and size of every file, the zip's size, and its download URL. With the same Node version, the same files give the same zip, so a second run changes no byte. Add `--dry-run` to see the report without writing anything.
+The script runs the validator again and stops on an error. It refuses the Langception app repository, so a pack cannot land in a catalog the app never reads. It writes `translation-pack-releases/<id>-<version>.zip` at the pack repository's root. It adds the pack's entry to `translation-pack-releases/catalog.json` with the SHA-256 and size of every file, the zip's size, and its download URL. With the same Node version, the same files give the same zip, so a second run changes no byte. Add `--dry-run` to see the report without writing anything.
 
 Raise `version` before every publish that changes a file. The script refuses a version lower than the one in the catalog, and the same version with other files. It deletes the pack's older zips and keeps the one before, because the raw CDN serves the previous catalog for about 5 minutes.
 
-Commit and push with the two git commands the script prints. A player's app sees the pack the next time the Translation Packs tab reads the catalog, on its first click or on the `↻`.
+Commit and push in the packs repository with the git commands the script prints. A player's app sees the pack the next time the Translation Packs tab reads the catalog, on its first click or on the `↻`.
 
 ## Adding a chapter to an existing pack
 

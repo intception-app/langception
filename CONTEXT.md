@@ -123,7 +123,7 @@ The Glossary shipped inside a Translation Pack. It sits under the app's own Glos
 _Avoid_: pack names, name table, pack dictionary
 
 **Pack Catalog**:
-The list of Translation Packs that the repository publishes. The Translation Packs tab in Settings reads it. An entry names one pack, its version, its zip, and a size and hash for every file in the zip. A player downloads, updates, or re-downloads a pack from the tab. The catalog changes without an app release.
+The list of Translation Packs that the pack repository (intception-app/translation-packs) publishes. The Translation Packs tab in Settings reads it. An entry names one pack, its version, its zip, and a size and hash for every file in the zip. A player downloads, updates, or re-downloads a pack from the tab. The catalog changes without an app release.
 _Avoid_: pack index, pack store, pack registry, pack marketplace
 
 ### App

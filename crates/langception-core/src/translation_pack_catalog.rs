@@ -1533,9 +1533,11 @@ mod tests {
 
     // ---- the real network, by hand ----
 
-    /// The round trip against a real catalog: fetch it, download its first
-    /// pack, install it into a temp packs root, and load it as the loop
-    /// would. Needs the network, so it is ignored by default. Run it with
+    /// The round trip against a real catalog: fetch it, then download every
+    /// pack it lists, install each into a temp packs root, and load each as
+    /// the loop would. A catalog can list many packs, and the first entry is
+    /// whichever id sorts first, so one pack checked is no catalog checked.
+    /// Needs the network, so it is ignored by default. Run it with
     /// `cargo test -p langception-core -- --ignored real_catalog_round_trip`.
     ///
     /// Two environment variables:
@@ -1565,20 +1567,25 @@ mod tests {
                 entry.url = format!("{base}/{segment}");
             }
         }
-        let entry = catalog.packs().first().expect("the catalog lists no pack").clone();
-
         let scratch = Scratch::new("real-catalog-round-trip");
         let packs_root = scratch.path.join("translation_packs");
-        let archive = scratch.path.join("download.zip");
-        download_pack(&transport, &entry, &archive).await.unwrap();
-        install_pack(&entry, &archive, &packs_root).unwrap();
+        for entry in catalog.packs {
+            let archive = scratch.path.join(format!("{}.zip", entry.id));
+            download_pack(&transport, &entry, &archive).await.unwrap();
+            install_pack(&entry, &archive, &packs_root).unwrap();
 
-        let pack = TranslationPack::load(
-            &packs_root,
-            &PackSelection { pack: entry.id.clone(), chapter: None },
-        )
-        .unwrap();
-        assert!(!pack.is_empty(), "the installed pack holds lines");
-        assert_eq!(installed_state(&entry, &packs_root), InstalledState::Current);
+            let pack = TranslationPack::load(
+                &packs_root,
+                &PackSelection { pack: entry.id.clone(), chapter: None },
+            )
+            .unwrap();
+            assert!(!pack.is_empty(), "pack {:?}: it installs, but it holds no line", entry.id);
+            assert_eq!(
+                installed_state(&entry, &packs_root),
+                InstalledState::Current,
+                "pack {:?}: installed, but not every pinned file reads back",
+                entry.id
+            );
+        }
     }
 }

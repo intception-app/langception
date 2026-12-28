@@ -7,6 +7,43 @@ Release (and appends the auto-generated commit list + Full Changelog
 link under it); a release with no section here fails the release build.
 See `docs/releasing.md` for the cut-a-release flow.
 
+## v0.5.2
+
+2026-12-29
+
+**TL;DR — Names that carry diacritics now survive OCR. A screen word
+like Glyndŵr, read by the OCR as GlyndWr, finds its Translation Pack
+and Glossary entry again — pinned translations fire on the words the
+OCR flattens, not only on the ones it reads perfectly.**
+
+### Downloads
+
+| File | Size | What it is |
+| --- | --- | --- |
+| `Langception_0.5.2_x64-setup.exe` | ≈ 17 MB | Recommended — installs per-user, no admin prompt |
+| `Langception_0.5.2_x64-portable.zip` | ≈ 23 MB | Run from a folder, nothing installs |
+| `pp-ocrv6-small.zip` / `pp-ocrv6-medium.zip` / `pp-ocrv6-korean.zip` | 24.9 / 95.7 / 8.0 MB | OCR Model Packs — **you don't need to grab these by hand**; the app downloads the one a reading language needs, by itself (unchanged) |
+
+### Bug Fixes
+
+**A dropped diacritic no longer hides a match.** The OCR reads a
+circumflexed Latin letter as its base letter — the screen says
+"Glyndŵr", the capture arrives as "GlyndWr" — and neither match
+surface could bridge that. The Glossary compared the two spellings
+character-exact, and the pack line lookup turned ŵ into a word
+separator, so the pack's "Glyndŵr" line indexed as "glynd r" while the
+capture normalized to "glyndwr"; whole-block pins, in-sentence prompt
+injection and full-line replacements all missed. Both sides now fold
+Latin diacritics to base letters before comparing, so ŵ matches w and
+é matches e wherever a captured line meets a pack term or a pack line.
+
+Thai and Japanese terms keep matching exactly as before: the fold
+covers only the Latin combining marks, so Thai tone marks and the
+Japanese voiced/semi-voiced pairs (が / か, ぱ / は) stay distinct. The
+editor also keeps storing an entry under the spelling you typed —
+"Glyndŵr" still reads "Glyndŵr" in the list and in prompts; folding
+happens only at match time.
+
 ## v0.5.1
 
 2026-12-28

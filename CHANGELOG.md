@@ -20,9 +20,9 @@ OCR flattens, not only on the ones it reads perfectly.**
 
 | File | Size | What it is |
 | --- | --- | --- |
-| `Langception_0.5.2_x64-setup.exe` | ≈ 17 MB | Recommended — installs per-user, no admin prompt |
-| `Langception_0.5.2_x64-portable.zip` | ≈ 23 MB | Run from a folder, nothing installs |
-| `pp-ocrv6-small.zip` / `pp-ocrv6-medium.zip` / `pp-ocrv6-korean.zip` | 24.9 / 95.7 / 8.0 MB | OCR Model Packs — **you don't need to grab these by hand**; the app downloads the one a reading language needs, by itself (unchanged) |
+| `Langception_0.5.2_x64-setup.exe` | 18.3 MB | Recommended — installs per-user, no admin prompt |
+| `Langception_0.5.2_x64-portable.zip` | 24.1 MB | Run from a folder, nothing installs |
+| `pp-ocrv6-small.zip` / `pp-ocrv6-medium.zip` / `pp-ocrv6-korean.zip` | 26.1 / 100.3 / 8.3 MB | OCR Model Packs — **you don't need to grab these by hand**; the app downloads the one a reading language needs, by itself (unchanged) |
 
 ### Bug Fixes
 

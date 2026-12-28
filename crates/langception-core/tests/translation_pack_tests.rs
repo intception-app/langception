@@ -140,6 +140,32 @@ mod translation_pack_tests {
         assert_eq!(pack.lookup("Wait — someone's here,” she said."), None);
     }
 
+    #[test]
+    fn a_hit_survives_a_dropped_circumflex() {
+        let root = Scratch::new("circumflex");
+        let pack = pack_of(
+            &root,
+            "game",
+            &[
+                ("Glyndŵr", "กลินดอร์"),
+                ("Glyndŵr steps out of the shadow", "กลินดอร์ก้าวออกจากเงา"),
+            ],
+        );
+
+        // OCR reads the circumflexed letter as its base letter, so the
+        // capture says "GlyndWr" where the pack line is "Glyndŵr".
+        assert_eq!(pack.lookup("GlyndWr"), exact("กลินดอร์"));
+        // A decomposing OCR keeps the mark as a character of its own.
+        assert_eq!(pack.lookup("Glyndw\u{302}r"), exact("กลินดอร์"));
+        assert_eq!(
+            pack.lookup("GlyndWr steps out of the shadow"),
+            exact("กลินดอร์ก้าวออกจากเงา")
+        );
+
+        // A different base letter is still a different word.
+        assert_eq!(pack.lookup("Glyndur"), None);
+    }
+
     // ---- Lookup: the final-punctuation budget ----
 
     #[test]

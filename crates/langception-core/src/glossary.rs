@@ -225,6 +225,26 @@ mod tests {
     }
 
     #[test]
+    fn match_folds_latin_diacritics() {
+        // OCR reads a circumflexed Latin letter as its base letter: the
+        // screen says "Glyndŵr", the capture arrives as "GlyndWr".
+        let mut g = glossary(&[("Glyndŵr", "กลินดอร์")]);
+        assert_eq!(g.lookup("GlyndWr"), Some("กลินดอร์".to_string()));
+        assert_eq!(g.lookup("Glyndŵr"), Some("กลินดอร์".to_string()));
+        // The injected term keeps the pack's spelling.
+        assert_eq!(
+            g.relevant_entries("GlyndWr speaks"),
+            vec![("Glyndŵr".to_string(), "กลินดอร์".to_string())]
+        );
+        // The fold collision lands on the existing key, the way the case
+        // rule does, and the stored key keeps the pack's spelling.
+        assert!(g.upsert(" GlyndWr ", "กลินดอร์ใหม่"));
+        assert_eq!(g.0.len(), 1, "no second key that matches the same text");
+        assert!(g.0.contains_key("Glyndŵr"), "the stored key keeps the pack's spelling");
+        assert_eq!(g.lookup("GlyndWr"), Some("กลินดอร์ใหม่".to_string()));
+    }
+
+    #[test]
     fn match_trims_surrounding_whitespace() {
         let g = glossary(&[("Vertin", "เวอร์ติน")]);
         assert_eq!(g.lookup("  Vertin  "), Some("เวอร์ติน".to_string()));

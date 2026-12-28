@@ -7,6 +7,79 @@ Release (and appends the auto-generated commit list + Full Changelog
 link under it); a release with no section here fails the release build.
 See `docs/releasing.md` for the cut-a-release flow.
 
+## v0.5.1
+
+2026-12-28
+
+**TL;DR — Translation Packs are now downloaded from inside the app. A
+new Settings tab lists every pack the maintainer published, shows what
+is installed on this device, and installs, updates or re-downloads a
+pack on one click — no more copying folders by hand.**
+
+### Downloads
+
+| File | Size | What it is |
+| --- | --- | --- |
+| `Langception_0.5.1_x64-setup.exe` | ≈ 17 MB | Recommended — installs per-user, no admin prompt |
+| `Langception_0.5.1_x64-portable.zip` | ≈ 23 MB | Run from a folder, nothing installs |
+| `pp-ocrv6-small.zip` / `pp-ocrv6-medium.zip` / `pp-ocrv6-korean.zip` | 24.9 / 95.7 / 8.0 MB | OCR Model Packs — **you don't need to grab these by hand**; the app downloads the one a reading language needs, by itself (unchanged from v0.3.0) |
+
+### Features
+
+**Settings → Translation Packs: the pack list, the states, the
+buttons.** The tab lists every pack published to
+[github.com/intception-app/translation-packs](https://github.com/intception-app/translation-packs),
+the app's pack repository, and reads the list when you first open the
+tab and whenever you press `↻` — launch makes no request.
+
+- Every pack shows its version, its size and the game it targets, with
+  the state on this device: **Not installed** with **Download**,
+  **Update available** with **Update**, **Installed** with
+  **Re-download**, or **On this device** for a pack you copied in by
+  hand (that still works).
+- An install verifies every file in the archive against a pinned
+  SHA-256 before anything is written, through the same installer Model
+  Packs use. A broken or tampered archive leaves your packs folder
+  exactly as it was.
+- A failed download shows its error under the row with a **Retry**,
+  and the other rows keep working.
+- When the pack list cannot be read, the tab says so and still lists
+  the packs on disk.
+- The tab follows the UI language, English and Thai.
+
+### Bug Fixes
+
+**The Model Pack progress bars on the Engines tab were invisible.**
+The bar's fill is a `span`, and an inline element takes neither the
+width nor the height its rule sets, so both bars drew an empty track
+and measured 0 × 0. One CSS declaration (`display: block`) makes the
+percent bar fill its track and the indeterminate bar animate again.
+
+**A crashed Model Pack download leaves no temp file behind.** The
+cleanup that removes a download's staging directory now removes a
+stale staging file too, so a leftover from a killed download is swept
+the next time a pack downloads.
+
+### Docs
+
+- `docs/translation-pack-catalog.md` holds the catalog contract, the
+  publish steps and verify-a-publish. ADR-0010 and ADR-0011 record the
+  hosting decisions.
+- `docs/manual-tests/translation-packs.md` gains "Downloading from the
+  catalog", the checklist for the new tab in a real session.
+- Packs are published with `publish_pack.mjs` into the pack
+  repository; the `build-translation-pack` skill documents the flow.
+
+### Misc
+
+- No new runtime dependency. `sha2` and `zip` join the shell's
+  dev-dependencies for its tests.
+- The publish script refuses a Windows-reserved folder name (`con`,
+  `nul`, …) as a pack id.
+- The first published pack is **Reverse: 1999 1.0.0**, live on the pack
+  repository; the app reads its catalog from `main` through the raw
+  URLs, the route the Update Check already uses.
+
 ## v0.5.0
 
 2026-12-28

@@ -2,7 +2,7 @@
   "apps": [
     {
       "name": "langception",
-      "version": "0.5.2",
+      "version": "0.5.3",
       "latest_update": "2026-12-29",
       "download_url": "https://github.com/intception-app/langception/releases/latest"
     }

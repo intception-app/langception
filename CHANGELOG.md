@@ -7,6 +7,44 @@ Release (and appends the auto-generated commit list + Full Changelog
 link under it); a release with no section here fails the release build.
 See `docs/releasing.md` for the cut-a-release flow.
 
+## v0.5.3
+
+2026-12-29
+
+**TL;DR — One-shot Capture translates the whole dragged set as ONE
+translation. A wrapped dialogue paragraph now comes back as one flowing
+Thai passage with one entry in the Results Window, instead of one
+separate translation per screen line.**
+
+### Downloads
+
+| File | Size | What it is |
+| --- | --- | --- |
+| `Langception_0.5.3_x64-setup.exe` | ≈ 18 MB | Recommended — installs per-user, no admin prompt |
+| `Langception_0.5.3_x64-portable.zip` | ≈ 24 MB | Run from a folder, nothing installs |
+| `pp-ocrv6-small.zip` / `pp-ocrv6-medium.zip` / `pp-ocrv6-korean.zip` | ≈ 26 / 100 / 8 MB | OCR Model Packs — **you don't need to grab these by hand**; the app downloads the one a reading language needs, by itself (unchanged) |
+
+### Bug Fixes
+
+**A One-shot Capture over a set of sentences now answers as one
+translation.** The one-shot used to split its answer per screen line:
+paragraph lines the OCR left unmerged each produced their own entry,
+and when the engine's reply did not map back onto those lines one to
+one, every line was re-requested in isolation — a wrapped sentence's
+second half came back as a context-free fragment ("enormous pack." →
+"ห่อขนาดใหญ่มาก"). The one-shot now joins everything it needs the
+engine for into one request and shows one result covering the dragged
+area, whatever leading the game uses and whatever shape the engine's
+answer takes. Glossary pins and Translation Pack lines still answer
+per line, exactly as written; Capture Zones are unchanged; and the
+OCR merge rules that keep menu rows apart are untouched.
+
+### Misc
+
+- No new dependency. The one-shot pass shrinks by ~70 lines: the
+  newline join, the reply-to-block mapping and the per-block fallback
+  are deleted, not guarded.
+
 ## v0.5.2
 
 2026-12-29

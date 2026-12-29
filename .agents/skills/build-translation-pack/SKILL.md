@@ -126,6 +126,8 @@ node .agents/skills/build-translation-pack/scripts/validate_pack.mjs <pack-folde
 
 Fix every error by retranslating the listed lines. Clear every glossary and cast warning the same way, or explain in the report why it stays. The other warnings stay in the report for the user.
 
+For a human proofread, `node .agents/skills/build-translation-pack/scripts/proof_pack.mjs <pack-folder>` writes a self-contained proof sheet (default the OS temp folder, `--out` to choose; never the pack folder): every line side-by-side EN | TH with speaker and cast badge, grouped game → chapter → part, searchable.
+
 ### 6. Report
 
 Lines extracted, lines translated, Glossary entries, cast, homoglyphs folded, validator warnings still open, and the validator summary. List any transcript line you dropped and why.

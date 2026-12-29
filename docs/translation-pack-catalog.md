@@ -70,12 +70,12 @@ When the catalog cannot be read, the tab says so and lists the packs on the devi
 
 ## Publish a pack
 
-You need a pack folder that passes `validate_pack.mjs`, with a `version` in its `pack.json`. The `build-translation-pack` skill in `.agents/skills/` builds and validates a pack. The pack publishes into a clone of [intception-app/translation-packs](https://github.com/intception-app/translation-packs), so the pack folder must live inside that clone. The working copy in the app repository's `translation_packs/` is not where a publish runs.
+You need a pack folder that passes `validate_pack.mjs`, with a `version` in its `pack.json`. The `build-translation-pack` skill in the packs repository (`.zcode/skills/build-translation-pack/`) builds and validates a pack. The pack publishes into a clone of [intception-app/translation-packs](https://github.com/intception-app/translation-packs), so the pack folder must live inside that clone. The working copy in the app repository's `translation_packs/` is not where a publish runs.
 
-1. Run the publish script with the pack folder as its argument:
+1. Run the publish script from the clone's root, with the pack folder as its argument:
 
    ```
-   node .agents/skills/build-translation-pack/scripts/publish_pack.mjs <pack-folder-in-the-packs-clone>
+   node .zcode/skills/build-translation-pack/scripts/publish_pack.mjs <pack-folder-in-the-packs-clone>
    ```
 
    Add `--dry-run` to see the report without writing anything.

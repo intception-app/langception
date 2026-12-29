@@ -1,7 +1,9 @@
 //! Translation Packs (CONTEXT.md; translation-packs tickets 01 and 02,
 //! ADR-0009): pre-translated screen lines for one game, answered by the
 //! text a read produced instead of the Translate Engine. The folder format
-//! is owned by `.agents/skills/build-translation-pack/SKILL.md` and
+//! is owned by the `build-translation-pack` skill in the pack repository
+//! ([intception-app/translation-packs](https://github.com/intception-app/translation-packs),
+//! `.zcode/skills/build-translation-pack/SKILL.md`) and
 //! `translation_packs/README.md`; this module only reads it.
 //!
 //! A pack is `translation_packs/<id>/` beside the config: `pack.json` (the

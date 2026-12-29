@@ -4067,26 +4067,30 @@ async fn one_shot_capture_merges_stacked_lines_too() {
     }
 }
 
-// ---- One-shot batched translation (ticket 69) ----
+// ---- One-shot passage translation (ticket 69) ----
 //
-// A one-shot is the "translate this long set of sentences" gesture, so the
-// classic pass sends every block it read in ONE engine request instead of
-// one request per line. The fused one-shot always was one call; zone passes
-// keep per-block translation (their dedup and Translation Context are per
-// block) and stay pinned by the zone tests above.
+// A one-shot is the "translate this passage" gesture: the classic pass
+// sends every engine-bound block as ONE request — the texts joined the way
+// a paragraph's own lines join — and shows the answer as ONE translation
+// over the union rect. The pass never maps a reply back onto blocks; the
+// fused one-shot always was one call; zone passes keep per-block
+// translation (their dedup and Translation Context are per block) and stay
+// pinned by the zone tests above.
 
 #[tokio::test]
 async fn one_shot_translates_spread_blocks_in_one_request() {
-    // Lines that do NOT merge (far apart rows leave the OCR as separate
-    // blocks) join into one request, and the reply — the engine contract's
-    // "Preserve line breaks" — splits back onto each block's own pill. A
-    // blank line the model inserted between answers is not an answer.
+    // Lines that do NOT merge (the Windows OCR box convention leaves even
+    // a wrapped dialogue line as separate blocks — its line boxes hug the
+    // glyphs, so tight leading misses the merge bound by fractions of a
+    // pixel) still translate as ONE passage: the texts join the way a
+    // paragraph's own lines join (a space here), the engine answers once,
+    // and ONE pill covers the union with the joined source text.
     let (mut h, orch) = harness().await;
-    let lines = vec![block(0, 0, "Hello"), block(0, 200, "Bye")];
+    let lines = vec![block(0, 0, "The castle"), block(0, 200, "stands still.")];
     h.images.send(frame_for(&lines)).await.unwrap();
     h.ocr_results.send(Ok(lines)).await.unwrap();
     h.responses
-        .send(Ok("สวัสดี\n\nลาก่อน".into()))
+        .send(Ok("ปราสาทยังตั้งตระหง่าน".into()))
         .await
         .unwrap();
 
@@ -4094,62 +4098,86 @@ async fn one_shot_translates_spread_blocks_in_one_request() {
 
     assert_eq!(
         h.translate.calls(),
-        ["Hello\nBye"],
-        "one request for the whole capture, calls were: {:?}",
+        ["The castle stands still."],
+        "one space-joined request, no newline, calls were: {:?}",
         h.translate.calls()
     );
-    for ((x, y, height), thai) in [((100, 100, 20), "สวัสดี"), ((100, 300, 20), "ลาก่อน")] {
-        match next_event(&mut h.events).await {
-            LoopEvent::Translated {
-                block,
-                translation,
-                origin,
-                ..
-            } => {
-                assert_eq!((block.x, block.y, block.height), (x, y, height));
-                assert_eq!(translation, thai);
-                assert_eq!(origin, EventOrigin::OneShot);
-            }
-            other => panic!("expected Translated \"{thai}\", got {other:?}"),
+    match next_event(&mut h.events).await {
+        LoopEvent::Translated {
+            block,
+            translation,
+            via,
+            origin,
+            ..
+        } => {
+            assert_eq!(
+                (block.x, block.y, block.width, block.height),
+                (100, 100, 100, 220),
+                "one pill over the union of both blocks' rects"
+            );
+            assert_eq!(block.text, "The castle stands still.", "the joined source");
+            assert_eq!(translation, "ปราสาทยังตั้งตระหง่าน");
+            assert_eq!(via, Via::Engine);
+            assert_eq!(origin, EventOrigin::OneShot);
         }
+        other => panic!("expected Translated, got {other:?}"),
     }
+    assert_no_event(&mut h.events, "one capture, one Translated event").await;
 }
 
 #[tokio::test]
-async fn a_batch_reply_that_does_not_map_back_falls_back_to_per_block() {
-    // The engine answered one line for two blocks: the batch cannot split
-    // it back onto the blocks, so the pass falls back to per-block requests
-    // — which cannot misalign — rather than showing a wrong pill or one
-    // blob across the capture.
+async fn a_reply_that_maps_to_nothing_still_answers_as_one() {
+    // The reply's shape is the engine's business: one line for three
+    // blocks maps onto nothing, and that is fine — the passage shows as
+    // ONE answer. No per-block fallback re-requests may fire; the old
+    // fallback translated the blocks in isolation, which is what turned
+    // wrapped sentences into context-free fragments.
     let (mut h, orch) = harness().await;
-    let lines = vec![block(0, 0, "Hello"), block(0, 200, "Bye")];
+    let lines = vec![
+        block(0, 0, "Hello"),
+        block(0, 200, "World"),
+        block(0, 400, "Again"),
+    ];
     h.images.send(frame_for(&lines)).await.unwrap();
     h.ocr_results.send(Ok(lines)).await.unwrap();
-    h.responses.send(Ok("สวัสดีและลาก่อน".into())).await.unwrap();
-    h.responses.send(Ok("[TH] Hello".into())).await.unwrap();
-    h.responses.send(Ok("[TH] Bye".into())).await.unwrap();
+    h.responses
+        .send(Ok("คำตอบเดียวสำหรับทั้งย่อหน้า".into()))
+        .await
+        .unwrap();
 
     orch.capture_once(REGION).await;
 
     assert_eq!(
         h.translate.calls(),
-        ["Hello\nBye", "Hello", "Bye"],
-        "the batch attempt, then one request per block, calls were: {:?}",
+        ["Hello World Again"],
+        "exactly ONE engine call whatever the reply's shape, calls were: {:?}",
         h.translate.calls()
     );
-    for thai in ["[TH] Hello", "[TH] Bye"] {
-        match next_event(&mut h.events).await {
-            LoopEvent::Translated { translation, .. } => assert_eq!(translation, thai),
-            other => panic!("expected Translated \"{thai}\", got {other:?}"),
+    match next_event(&mut h.events).await {
+        LoopEvent::Translated {
+            block,
+            translation,
+            ..
+        } => {
+            assert_eq!(
+                (block.x, block.y, block.width, block.height),
+                (100, 100, 100, 420),
+                "one pill over the union of all three blocks' rects"
+            );
+            assert_eq!(block.text, "Hello World Again");
+            assert_eq!(translation, "คำตอบเดียวสำหรับทั้งย่อหน้า");
         }
+        other => panic!("expected Translated, got {other:?}"),
     }
+    assert_no_event(&mut h.events, "the fallback path is gone").await;
 }
 
 #[tokio::test]
 async fn a_one_shot_glossary_pin_never_rides_the_batch() {
     // A whole-block Glossary match is the user's own Thai: it pins without
-    // the engine — and without joining the batch — while the unpinned
-    // block's batch-of-one goes through the pre-69 lone-block path.
+    // the engine — and without riding the one request — while the
+    // unpinned remainder is the only text the engine sees, answered per
+    // block at its own rect.
     let mut glossary = Glossary::default();
     glossary
         .0
@@ -4161,7 +4189,11 @@ async fn a_one_shot_glossary_pin_never_rides_the_batch() {
 
     orch.capture_once(REGION).await;
 
-    assert_eq!(h.translate.calls(), ["Bye"], "the pin skips the engine");
+    assert_eq!(
+        h.translate.calls(),
+        ["Bye"],
+        "the pin skips the engine; only the unpinned remainder rides the request"
+    );
     match next_event(&mut h.events).await {
         LoopEvent::Translated { translation, via, .. } => {
             assert_eq!(translation, "เวอร์ติน");
@@ -4170,43 +4202,54 @@ async fn a_one_shot_glossary_pin_never_rides_the_batch() {
         other => panic!("expected the glossary Translated first, got {other:?}"),
     }
     match next_event(&mut h.events).await {
-        LoopEvent::Translated { translation, via, .. } => {
+        LoopEvent::Translated { block, translation, via, .. } => {
+            assert_eq!(
+                (block.x, block.y, block.width, block.height),
+                (100, 300, 100, 20),
+                "the unpinned block answers at its own rect"
+            );
             assert_eq!(translation, "[TH] Bye");
             assert_eq!(via, Via::Engine);
         }
         other => panic!("expected the engine Translated second, got {other:?}"),
     }
+    assert_no_event(&mut h.events, "one pin answer plus one engine answer").await;
 }
 
 #[tokio::test]
-async fn genderless_scrubs_every_line_of_a_batch_reply() {
-    // Ticket 66's scrub rides the batch the same way it rides a per-block
-    // reply: line by line, after the split maps lines back onto blocks.
+async fn genderless_scrubs_the_joined_reply() {
+    // Ticket 66's scrub rides the one request the same way it rides a
+    // per-block reply: over the joined answer, before it displays.
     let (mut h, orch) = harness_genderless().await;
     let lines = vec![block(0, 0, "Hello"), block(0, 200, "Bye")];
     h.images.send(frame_for(&lines)).await.unwrap();
     h.ocr_results.send(Ok(lines)).await.unwrap();
     h.responses
-        .send(Ok("ผมจะไป\nหนูจะมา".into()))
+        .send(Ok("ผมจะไป หนูจะมา".into()))
         .await
         .unwrap();
 
     orch.capture_once(REGION).await;
 
-    assert_eq!(h.translate.calls(), ["Hello\nBye"]);
-    for thai in ["ฉันจะไป", "ฉันจะมา"] {
-        match next_event(&mut h.events).await {
-            LoopEvent::Translated { translation, .. } => assert_eq!(translation, thai),
-            other => panic!("expected Translated \"{thai}\", got {other:?}"),
+    assert_eq!(
+        h.translate.calls(),
+        ["Hello Bye"],
+        "one joined request, calls were: {:?}",
+        h.translate.calls()
+    );
+    match next_event(&mut h.events).await {
+        LoopEvent::Translated { translation, .. } => {
+            assert_eq!(translation, "ฉันจะไป ฉันจะมา");
         }
+        other => panic!("expected the scrubbed Translated, got {other:?}"),
     }
 }
 
 #[tokio::test]
 async fn a_batched_one_shot_charges_the_translate_stage_once() {
-    // Ticket 47's pinning, ticket 69 edition: three blocks in one request
-    // are ONE engine charge, not three — and every block still counts as
-    // translated in the timing row.
+    // Ticket 47's pinning: three blocks in one request are ONE engine
+    // charge, not three — and the joined passage is ONE translated block
+    // in the timing row, the event count the Results Window shows.
     let (mut h, orch) = harness().await;
     h.pin_stage_costs(5, 40, 30);
     let lines = vec![
@@ -4217,16 +4260,19 @@ async fn a_batched_one_shot_charges_the_translate_stage_once() {
     h.images.send(frame_for(&lines)).await.unwrap();
     h.ocr_results.send(Ok(lines)).await.unwrap();
     h.responses
-        .send(Ok("สวัสดี\nลาก่อน\nโอเค".into()))
+        .send(Ok("สวัสดี ลาก่อน โอเค".into()))
         .await
         .unwrap();
 
     orch.capture_once(REGION).await;
 
-    assert_eq!(h.translate.calls(), ["Hello\nBye\nOkay"]);
-    for _ in 0..3 {
-        next_event(&mut h.events).await; // the three Translated rows
-    }
+    assert_eq!(
+        h.translate.calls(),
+        ["Hello World Okay"],
+        "one space-joined request, calls were: {:?}",
+        h.translate.calls()
+    );
+    let _ = next_event(&mut h.events).await; // the one Translated row
     match next_timing(&mut h.events).await {
         LoopEvent::Timing {
             origin,
@@ -4243,7 +4289,7 @@ async fn a_batched_one_shot_charges_the_translate_stage_once() {
             assert_eq!(ocr_ms, Some(40));
             assert_eq!(translate_ms, Some(30), "one request, one charge");
             assert_eq!(fused_ms, None);
-            assert_eq!(blocks_translated, 3);
+            assert_eq!(blocks_translated, 1, "the joined passage is one block");
             assert_eq!(total_ms, 75);
         }
         other => panic!("expected Timing, got {other:?}"),
@@ -5246,8 +5292,9 @@ async fn a_pack_line_keeps_its_own_gendered_wording() {
 #[tokio::test]
 async fn a_one_shot_pack_line_never_rides_the_batch() {
     // The one-shot pass: the pack line is shown without the engine and
-    // without joining the batch, traced by its own route; the other block
-    // goes alone through the engine.
+    // without riding the one request, traced by its own route; the
+    // unpinned remainder is the only text the engine sees, answered per
+    // block at its own rect.
     let pack = translation_pack(&[("Start", "เริ่ม")]);
     let (mut h, orch) = harness().await;
     let orch = orch.with_translation_pack(pack);
@@ -5257,7 +5304,11 @@ async fn a_one_shot_pack_line_never_rides_the_batch() {
 
     orch.capture_once(REGION).await;
 
-    assert_eq!(h.translate.calls(), ["Bye"], "the pack line skips the engine");
+    assert_eq!(
+        h.translate.calls(),
+        ["Bye"],
+        "the pack line skips the engine; only the unpinned remainder rides the request"
+    );
     match next_event(&mut h.events).await {
         LoopEvent::Translated {
             translation, via, ..
@@ -5268,9 +5319,12 @@ async fn a_one_shot_pack_line_never_rides_the_batch() {
         other => panic!("expected the pack Translated first, got {other:?}"),
     }
     match next_event(&mut h.events).await {
-        LoopEvent::Translated {
-            translation, via, ..
-        } => {
+        LoopEvent::Translated { block, translation, via, .. } => {
+            assert_eq!(
+                (block.x, block.y, block.width, block.height),
+                (100, 300, 100, 20),
+                "the unpinned block answers at its own rect"
+            );
             assert_eq!(translation, "[TH] Bye");
             assert_eq!(via, Via::Engine);
         }

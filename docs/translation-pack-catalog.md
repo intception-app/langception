@@ -94,6 +94,7 @@ You need a pack folder that passes `validate_pack.mjs`, with a `version` in its 
 The script does this work:
 
 - It writes `translation-pack-releases/<id>-<version>.zip`. The zip is flat, sorted by file name, and built with a fixed timestamp, so the same files give the same bytes on the same Node version.
+- It excludes `proof.json`, the proof server's working notes inside the pack folder, from the zip and its file pins. Every other file in the folder is pinned.
 - It writes or replaces the pack's entry in `translation-pack-releases/catalog.json`.
 - It deletes the pack's older zips, and keeps the new zip and the one with the highest version before it. A cached catalog still finds the previous zip.
 - It writes each file through a temporary name and a rename, so a run that stops midway leaves the previous whole file in place.

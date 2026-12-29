@@ -284,7 +284,7 @@ fn column_overlap(a: &TextBlock, b: &TextBlock) -> f64 {
 /// Joins two lines' text for `source`: a space between words of
 /// space-delimited scripts (EN, KO), a bare concat for CJK (JA, ZH),
 /// where an inter-character space is not part of the writing system.
-fn join_text(prev: &str, next: &str, source: SourceLanguage) -> String {
+pub(crate) fn join_text(prev: &str, next: &str, source: SourceLanguage) -> String {
     let (prev, next) = (prev.trim_end(), next.trim_start());
     match source {
         SourceLanguage::En | SourceLanguage::Ko => format!("{prev} {next}"),

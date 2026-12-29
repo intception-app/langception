@@ -84,7 +84,7 @@
 
 use crate::glossary::Glossary;
 use crate::hash::{block_dhash, frame_checksum};
-use crate::merge::merge_lines;
+use crate::merge::{join_text, merge_lines};
 use crate::ports::{
     CaptureSource, CapturedImage, Clock, ExcludedBlock, FusedEngine, OcrEngine, Region,
     SourceLanguage, TextBlock, TranslateEngine, Zone,
@@ -852,31 +852,25 @@ impl Orchestrator {
         self.emit_timing(origin, timings, started, true);
     }
 
-    /// The one-shot classic pass's translation (ticket 69): every Text
-    /// Block the capture found goes to the Translate Engine in ONE request,
-    /// because a one-shot is the "translate this long set of sentences"
-    /// gesture — per-block requests translate each line in isolation
-    /// (pronouns, register, and sentence flow cannot cross blocks) at N
-    /// times the request cost. Whole-block Glossary matches and Translation
-    /// Pack lines still answer first (their Thai is the user's or the
-    /// pack's own, never rewritten, so it never rides a batch); the
-    /// engine-bound blocks join with newlines — block text is single-line,
-    /// `merge_lines` joins its lines with a space or a bare concat — and
-    /// the reply splits back per line, the engine contract's "Preserve
-    /// line breaks" doing the mapping, each block emitting its own pill at
-    /// its own rect.
-    ///
-    /// Two passes skip the join/split deliberately: a single eligible
-    /// block is exactly the pre-69 path ([`Self::translate_and_emit`]),
-    /// so one paragraph's legitimate multi-line reply can never miscount;
-    /// and a reply whose non-empty trimmed line count does not map back
-    /// onto the blocks (the engine merged or split lines) falls back to
-    /// per-block requests, which cannot misalign. An engine error emits
-    /// one Translate-stage error for the pass — a dead engine is not
-    /// re-hammered once per block. Zone passes keep per-block translation:
-    /// their dedup, tracking state, and Translation Context are per block,
-    /// none of which a one-shot has (ticket 44's empty context is what
-    /// rides the batched guidance).
+    /// The one-shot classic pass's translation (ticket 69): the capture
+    /// translates as ONE translation. After the per-block eligibility and
+    /// pin passes (whole-block Glossary matches and Translation Pack lines
+    /// answer first — their Thai is the user's or the pack's own, never
+    /// rewritten, so they never ride the request), every engine-bound
+    /// block's text joins with the merge module's join rule — the way
+    /// [`merge_lines`] joins a paragraph's own lines — into ONE
+    /// Translate Engine request, one block just as much as several, and
+    /// the reply emits as ONE [`LoopEvent::Translated`]: a synthetic Text
+    /// Block over the union rect whose text is the joined source, the
+    /// same shape a merged paragraph already has. The pass never maps a
+    /// reply back onto blocks: the old per-line join assumed the engine
+    /// preserves newlines its answer to a wrapped passage does not keep,
+    /// and the mapping's per-block fallback translated context-free
+    /// fragments. An engine failure emits one Translate-stage error for
+    /// the pass — a dead engine is not re-hammered once per block. Zone
+    /// passes keep per-block translation: their dedup, tracking state, and
+    /// Translation Context are per block, none of which a one-shot has
+    /// (ticket 44's empty context is what rides the request).
     #[allow(clippy::too_many_arguments)]
     async fn translate_one_shot(
         &self,
@@ -909,36 +903,10 @@ impl Orchestrator {
         }
         timings.translate_ran = true;
 
-        // A lone eligible block is the pre-69 path verbatim: one request,
-        // whatever the reply's shape — a paragraph's legitimate multi-line
-        // answer must never miscount against a join/split.
-        if eligible.len() == 1 {
-            let (block, text) = eligible.remove(0);
-            if let Some((_, via)) = self
-                .translate_and_emit(
-                    region,
-                    block,
-                    &text,
-                    origin,
-                    label,
-                    // No zone context in a one-shot pass (ticket 44).
-                    &[],
-                    self.sampled_style(image, block),
-                    timings,
-                )
-                .await
-            {
-                timings.blocks_translated += 1;
-                timings.trace(text, via.into());
-            }
-            return;
-        }
-
-        // The Glossary pin, then a Translation Pack line — neither ever
-        // rides the batch — then the rest joins into the one request. The
-        // whole production — pre-engine answers plus the batched call — is
-        // this window; a mismatch fallback's per-block re-requests add
-        // their own windows below, so `translate_ms` stays the true total.
+        // The Glossary pin, then a Translation Pack line — neither is ever
+        // rewritten, so each answers per block here — then the rest joins
+        // into the one request. The whole production — pre-engine answers
+        // plus the engine call — is this timing window.
         let translate_started = self.clock.now_ms();
         let mut engine_blocks: Vec<(&TextBlock, String)> = Vec::new();
         for (block, text) in eligible {
@@ -958,130 +926,91 @@ impl Orchestrator {
                 None => engine_blocks.push((block, text)),
             }
         }
-        let mut batched: Option<String> = None;
-        if engine_blocks.len() >= 2 {
-            let joined = engine_blocks
-                .iter()
-                .map(|(_, text)| text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            // The same guidance a per-block request would carry, computed
-            // over the joined text: relevance over it IS the union of the
-            // per-block entries, and the one-shot has no zone context to
-            // continue from (ticket 44).
-            let guidance = crate::ports::TranslationGuidance {
-                glossary: self.glossary.relevant_entries(&joined),
-                genderless: self.config.genderless,
-                custom_base: self.config.translation_prompt_override.clone(),
-                preset: self.config.prompt_preset.clone(),
-                recent_translations: Vec::new(),
-            };
-            match self
-                .translate
-                .translate_guided(
-                    &joined,
-                    self.config.source_language,
-                    crate::ports::TARGET_LANGUAGE,
-                    &guidance,
-                )
-                .await
-            {
-                Ok(reply) => batched = Some(reply),
-                // The same surface a per-block failure gets (one
-                // Translate-stage event for the pass) — and no fallback
-                // re-requests: a dead engine is not hammered once per block.
-                Err(e) => self.emit(Stage::Translate, format!("{label}: {}", e.message)),
-            }
-        }
-        timings.translate_ms += self.clock.now_ms().saturating_sub(translate_started);
-
-        // Everything but one block pinned: the survivor goes alone, the
-        // pre-69 way (a one-block batch could only miscount).
-        if engine_blocks.len() < 2 {
-            if let Some((block, text)) = engine_blocks.pop() {
-                if let Some((_, via)) = self
-                    .translate_and_emit(
-                        region,
-                        block,
-                        &text,
-                        origin,
-                        label,
-                        &[],
-                        self.sampled_style(image, block),
-                        timings,
-                    )
-                    .await
-                {
-                    timings.blocks_translated += 1;
-                    timings.trace(text, via.into());
-                }
-            }
+        if engine_blocks.is_empty() {
+            // Every block pinned: the window above is the whole
+            // production, and no engine stage ran beyond the lookups.
+            timings.translate_ms += self.clock.now_ms().saturating_sub(translate_started);
             return;
         }
-        let Some(reply) = batched else {
-            // The batch failed: the error is already emitted. Falling back
-            // would hammer a dead engine once per block.
-            return;
+        // The engine-bound blocks join the way `merge_lines` joins a
+        // paragraph's own lines: a space between EN/KO words, a bare
+        // concat for JA/ZH. The join of one block is that block's text, so
+        // a capture with a single engine-bound block rides the same one
+        // request — and no newline ever rides it: a newline asks the
+        // engine for a line-for-line mapping back onto the blocks that a
+        // wrapped passage's answer never keeps.
+        let mut joined = engine_blocks[0].1.clone();
+        for (_, text) in engine_blocks.iter().skip(1) {
+            joined = join_text(&joined, text, self.config.source_language);
+        }
+        // The same guidance a per-block request would carry, computed over
+        // the joined text: relevance over it IS the union of the per-block
+        // entries, and the one-shot has no zone context to continue from
+        // (ticket 44).
+        let guidance = crate::ports::TranslationGuidance {
+            glossary: self.glossary.relevant_entries(&joined),
+            genderless: self.config.genderless,
+            custom_base: self.config.translation_prompt_override.clone(),
+            preset: self.config.prompt_preset.clone(),
+            recent_translations: Vec::new(),
         };
-        // The contract's "Preserve line breaks" is the mapping: one
-        // non-empty line per block, in order. Whitespace around a line is
-        // display noise (block text is trimmed), and a blank line the model
-        // inserted between answers is not an answer.
-        let lines: Vec<&str> = reply
-            .lines()
-            .map(|line| line.trim())
-            .filter(|line| !line.is_empty())
-            .collect();
-        if lines.len() != engine_blocks.len() {
-            // The engine merged or split lines — the batch cannot map back
-            // onto the blocks. Per-block requests cannot misalign; the cost
-            // is one extra request round exactly when the reply misbehaved.
-            for (block, text) in engine_blocks {
-                if let Some((_, via)) = self
-                    .translate_and_emit(
-                        region,
-                        block,
-                        &text,
-                        origin,
-                        label,
-                        &[],
-                        self.sampled_style(image, block),
-                        timings,
-                    )
-                    .await
-                {
-                    timings.blocks_translated += 1;
-                    timings.trace(text, via.into());
+        let answered = self
+            .translate
+            .translate_guided(
+                &joined,
+                self.config.source_language,
+                crate::ports::TARGET_LANGUAGE,
+                &guidance,
+            )
+            .await;
+        // One-shot provenance (ticket 04), the same probe
+        // `translate_and_emit` makes: read right after the await — this
+        // one request is the pass's only engine call, and the caching
+        // engine layer still answers cached or live.
+        let via = if self.translate.last_answer_cached() {
+            Via::EngineCached
+        } else {
+            Via::Engine
+        };
+        timings.translate_ms += self.clock.now_ms().saturating_sub(translate_started);
+        match answered {
+            Ok(reply) => {
+                // The same belt-and-braces scrub as translate_and_emit:
+                // the prompt instruction is the LLM mechanism, the scrub
+                // guarantees it for every engine (a no-op on
+                // already-neutral text).
+                let thai = if self.config.genderless {
+                    crate::genderless::scrub(&reply)
+                } else {
+                    reply
+                };
+                // ONE pill for the whole passage: the union rect the
+                // overlay covers, the joined source the Results Window
+                // names — the same shape a merged paragraph already has.
+                let mut union = engine_blocks[0].0.clone();
+                for (block, _) in engine_blocks.iter().skip(1) {
+                    let right = (union.x + union.width as i32).max(block.x + block.width as i32);
+                    let bottom = (union.y + union.height as i32).max(block.y + block.height as i32);
+                    union.x = union.x.min(block.x);
+                    union.y = union.y.min(block.y);
+                    union.width = (right - union.x) as u32;
+                    union.height = (bottom - union.y) as u32;
                 }
+                union.text = joined.clone();
+                self.emit_translated(
+                    region,
+                    &union,
+                    thai,
+                    via,
+                    origin,
+                    self.sampled_style(image, &union),
+                );
+                timings.blocks_translated += 1;
+                timings.trace(joined, via.into());
             }
-            return;
-        }
-        for ((block, text), line) in engine_blocks.iter().zip(lines) {
-            // The same belt-and-braces scrub as translate_and_emit: the
-            // prompt instruction is the LLM mechanism, the scrub guarantees
-            // it for every engine (a no-op on already-neutral text).
-            let thai = if self.config.genderless {
-                crate::genderless::scrub(line)
-            } else {
-                line.to_string()
-            };
-            // One-shot provenance (ticket 04): same probe as the loop path.
-            let via = if self.translate.last_answer_cached() {
-                Via::EngineCached
-            } else {
-                Via::Engine
-            };
-            self.emit_translated(
-                region,
-                block,
-                thai,
-                via,
-                origin,
-                self.sampled_style(image, block),
-            );
-            timings.blocks_translated += 1;
-            let disposition = ReadDisposition::from(via);
-            timings.trace(text.clone(), disposition);
+            // One Translate-stage event for the pass, and no per-block
+            // re-requests: a dead engine is not hammered once per block.
+            Err(e) => self.emit(Stage::Translate, format!("{label}: {}", e.message)),
         }
     }
 

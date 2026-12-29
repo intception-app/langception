@@ -4268,7 +4268,7 @@ async fn a_batched_one_shot_charges_the_translate_stage_once() {
 
     assert_eq!(
         h.translate.calls(),
-        ["Hello World Okay"],
+        ["Hello Bye Okay"],
         "one space-joined request, calls were: {:?}",
         h.translate.calls()
     );

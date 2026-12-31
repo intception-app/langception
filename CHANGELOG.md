@@ -7,6 +7,55 @@ Release (and appends the auto-generated commit list + Full Changelog
 link under it); a release with no section here fails the release build.
 See `docs/releasing.md` for the cut-a-release flow.
 
+## v0.5.4
+
+2026-12-31
+
+**TL;DR — Translation Packs answer repeated lines in playthrough order,
+and symbol-only captures no longer invite invented translations.**
+
+### Downloads
+
+| File | Size | What it is |
+| --- | --- | --- |
+| `Langception_0.5.4_x64-setup.exe` | ≈ 18 MB | Recommended — installs per-user, no admin prompt |
+| `Langception_0.5.4_x64-portable.zip` | ≈ 24 MB | Run from a folder, nothing installs |
+| `pp-ocrv6-small.zip` / `pp-ocrv6-medium.zip` / `pp-ocrv6-korean.zip` | ≈ 26 / 100 / 8 MB | OCR Model Packs — **you don't need to grab these by hand**; the app downloads the one a reading language needs, by itself (unchanged) |
+
+### Bug Fixes
+
+**A line a pack holds more than once now answers in playthrough order.**
+When a Translation Pack carries the same English line several times —
+the same words the game shows again later — every capture used to come
+back as the first occurrence's Thai. Each capture now walks the key's
+lines in pack order: the first hit takes the first Thai, the next hit
+the next, past the last wrapping back to the first, so the same words
+at a later point in the game reach their own translation. A candidate
+whose line does not answer consumes nothing (a punctuation-relaxed
+lookup still picks the cheapest line), and a fresh pack load — a loop
+start, a chapter change — resets the sequence.
+
+**Symbol-only lines pass through the prompts unchanged.** A captured
+line that is only punctuation or symbols (`...`, `?!`, `***`) has
+nothing to translate; the translation and fused prompts now say so
+explicitly instead of inviting the engine to invent dialogue for it
+(translation-prompt v4 → v5, fused-prompt v3 → v4).
+
+### Docs
+
+- The pack publish contract excludes `proof.json` working notes.
+
+### Misc
+
+- No new dependency.
+- The translation-pack build/validate/publish/proof skills and scripts
+  moved to the translation-packs repository, so one clone of that repo
+  carries the whole pack lifecycle; this repo's docs point at the new
+  home.
+- The app verification skill (`verify-langception`) is now tracked in
+  the repo, so a clone on another machine carries the verification
+  workflow too.
+
 ## v0.5.3
 
 2026-12-29

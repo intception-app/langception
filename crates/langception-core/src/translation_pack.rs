@@ -35,6 +35,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// The pack manifest, `pack.json`. `source_lang` guards a Profile bound to
 /// another Source Language and `chapters` titles the chapter picker; `exe`,
@@ -157,9 +158,11 @@ const FINAL_PUNCTS: [FinalPunct; 5] = [
 ];
 
 /// A loaded pack: its lines indexed for [`Self::lookup`], plus its
-/// manifest and Pack Glossary for the shell. Immutable once loaded — the
-/// shell loads one per loop start and shares it behind an `Arc`.
-#[derive(Debug, Clone)]
+/// manifest and Pack Glossary for the shell. The lines are immutable once
+/// loaded — the shell loads one per loop start and shares it behind an
+/// `Arc` — the one exception being the consumption position below,
+/// advanced through interior mutability the call sites never see.
+#[derive(Debug)]
 pub struct TranslationPack {
     manifest: PackManifest,
     /// The Pack Glossary (`glossary.json`).
@@ -167,11 +170,25 @@ pub struct TranslationPack {
     /// Every loaded line's Thai exactly as written, in load order: chapter
     /// files in sorted order, lines in file order. Indexed by `index`.
     thai: Vec<String>,
-    /// `(body, final-punctuation class)` → the FIRST line holding them.
-    /// Only the first is ever read — an exact hit is the first of its kind,
-    /// and so is every candidate of a relaxed one — so one index per key
-    /// is the whole lookup.
-    index: HashMap<(String, FinalPunct), usize>,
+    /// `(body, final-punctuation class)` → every line holding them, in
+    /// file order. One English line may hold several Thai answers, and
+    /// [`Self::lookup`] walks each key's lines in sequence instead of
+    /// pinning the first (`.scratch/pack-duplicate-sequence/spec.md`),
+    /// so a later translation is reachable too.
+    index: HashMap<(String, FinalPunct), Vec<usize>>,
+    /// The next line each key answers: `(body, class)` → a position into
+    /// its `index` vector, absent meaning the first. [`Self::lookup`]
+    /// advances a key only when that key's line answers, wrapping past
+    /// the last line to the first. The map sits behind a `Mutex` because
+    /// everything holding the pack's `Arc` — the main loop and the
+    /// One-shot orchestrator — reads the same playthrough in real time,
+    /// so they share one sequence, and a fresh [`Self::load`] (a loop
+    /// start, a chapter change) resets it without extra code. Each
+    /// [`Self::lookup`] resolves and advances under one lock
+    /// acquisition, so the two readers can never both answer the same
+    /// duplicate; the guard holds only this map, never the returned
+    /// [`PackHit`], which borrows `thai`.
+    positions: Mutex<HashMap<(String, FinalPunct), usize>>,
     selection: PackSelection,
 }
 
@@ -320,6 +337,7 @@ impl TranslationPack {
             glossary,
             thai: Vec::new(),
             index: HashMap::new(),
+            positions: Mutex::new(HashMap::new()),
             selection: selection.clone(),
         };
         for path in chapter_files(&dir, selection.chapter.as_deref())? {
@@ -333,12 +351,19 @@ impl TranslationPack {
     /// line does, which is the loop's signal to go on to the Translate
     /// Engine.
     ///
+    /// A key the pack holds several lines for is answered by its
+    /// consumption position (`.scratch/pack-duplicate-sequence/spec.md`):
+    /// the first hit takes the key's first line in file order, each
+    /// further hit the next, past the last wrapping to the first. Both
+    /// tiers resolve through that one rule.
+    ///
     /// In order:
     ///
-    /// 1. Same body, same class → [`PackTier::Exact`], the first such line.
+    /// 1. Same body, same class → the key's next line, [`PackTier::Exact`];
+    ///    the key's position advances.
     /// 2. Same body, a class the pack holds a line in AND the captured
     ///    line's budget allows ([`relax_cost`]): the cheapest such class,
-    ///    and when several tie, the first line of each. If those disagree
+    ///    and when several tie, the next line of each. If those disagree
     ///    on the Thai — and the relaxation cost more than the full-stop
     ///    step, or the line is under 4 words — there is no telling which
     ///    line was meant, so `None`; otherwise the lowest line index,
@@ -346,46 +371,60 @@ impl TranslationPack {
     ///    the ellipsis case: from an ellipsis, a full-stop line and a bare
     ///    line cost the same 2.) A cheaper class with no line in the pack
     ///    does not shadow a reachable costlier one: a full stop still
-    ///    answers an ellipsis line when that is the only line the pack has.
+    ///    answers an ellipsis line when that is the only line the pack
+    ///    has. Candidate classes are only peeked — a class whose line
+    ///    does not answer consumes nothing.
     /// 3. An empty body (a bare `...` line) matches on class equality only,
     ///    never relaxed — there are no letters to vouch for it.
     pub fn lookup(&self, text: &str) -> Option<PackHit<'_>> {
         let (body, class) = normalize(text);
-        if let Some(&first) = self.index.get(&(body.clone(), class)) {
-            return Some(self.hit(first, PackTier::Exact));
+        if let Some(lines) = self.index.get(&(body.clone(), class)) {
+            let mut pos = self.positions.lock().expect("pack position lock");
+            let line = Self::peek(&mut pos, &body, class, lines);
+            Self::advance(&mut pos, &body, class);
+            return Some(self.hit(line, PackTier::Exact));
         }
         let budget = relax_budget(&body);
         if budget == 0 {
             return None; // an empty body lands here too: under 3 letters
         }
         // Every pack line sharing the body whose class the budget reaches,
-        // paired with what reaching it costs.
-        let mut candidates: Vec<(u8, usize)> = FINAL_PUNCTS
+        // as (cost, class, the class's lines). Resolved to lines only
+        // after the cheapest cost wins, so a losing candidate never
+        // consumes.
+        let mut candidates: Vec<(u8, FinalPunct, &Vec<usize>)> = FINAL_PUNCTS
             .iter()
             .filter_map(|&other| {
                 Some((
                     relax_cost(class, other).filter(|&cost| cost <= budget)?,
                     other,
+                    self.index.get(&(body.clone(), other))?,
                 ))
             })
-            .filter_map(|(cost, other)| {
-                self.index
-                    .get(&(body.clone(), other))
-                    .map(|&line| (cost, line))
-            })
             .collect();
-        let best_cost = candidates.iter().map(|&(cost, _)| cost).min()?;
-        candidates.retain(|&(cost, _)| cost == best_cost);
-        candidates.sort_unstable();
-        let answers: HashSet<&str> = candidates
+        let best_cost = candidates.iter().map(|&(cost, _, _)| cost).min()?;
+        candidates.retain(|&(cost, _, _)| cost == best_cost);
+        // The next line of each tied class, without consuming it yet.
+        // One lock covers resolution through the winner's advance, so a
+        // second reader sharing the pack's `Arc` cannot answer the same
+        // line.
+        let mut pos = self.positions.lock().expect("pack position lock");
+        let mut resolved: Vec<(usize, FinalPunct)> = candidates
             .iter()
-            .map(|&(_, line)| self.thai[line].as_str())
+            .map(|&(_, other, lines)| (Self::peek(&mut pos, &body, other, lines), other))
+            .collect();
+        resolved.sort_by_key(|&(line, _)| line);
+        let answers: HashSet<&str> = resolved
+            .iter()
+            .map(|&(line, _)| self.thai[line].as_str())
             .collect();
         let words = body.split(' ').count();
         if answers.len() > 1 && (best_cost > 1 || words < 4) {
             return None;
         }
-        Some(self.hit(candidates[0].1, PackTier::Relaxed))
+        let (line, answered) = resolved[0];
+        Self::advance(&mut pos, &body, answered);
+        Some(self.hit(line, PackTier::Relaxed))
     }
 
     /// How many lines the pack holds — the launch summary's `lines=` and
@@ -424,6 +463,32 @@ impl TranslationPack {
         }
     }
 
+    /// The line the key `(body, class)` answers next, read from `pos`
+    /// without consuming it: its position into `lines`, absent meaning
+    /// the first, wrapped past the last to the first. The caller holds
+    /// the lock from here through the matching [`Self::advance`], so
+    /// resolving and consuming a line is one lock acquisition.
+    fn peek(
+        pos: &mut HashMap<(String, FinalPunct), usize>,
+        body: &str,
+        class: FinalPunct,
+        lines: &[usize],
+    ) -> usize {
+        let next = pos
+            .get(&(body.to_string(), class))
+            .copied()
+            .unwrap_or(0);
+        lines[next % lines.len()]
+    }
+
+    /// Consumes the line [`Self::peek`] answered: the key's next lookup
+    /// takes the following line, wrapping past the last to the first.
+    fn advance(pos: &mut HashMap<(String, FinalPunct), usize>, body: &str, class: FinalPunct) {
+        pos.entry((body.to_string(), class))
+            .and_modify(|next| *next += 1)
+            .or_insert(1);
+    }
+
     /// Indexes one chapter file's lines, appending them to `thai`.
     fn add_chapter(&mut self, path: &Path) -> Result<(), PackError> {
         let text = read_text(path)?;
@@ -454,7 +519,10 @@ impl TranslationPack {
                 });
             }
             let (body, class) = normalize(&parsed.en);
-            self.index.entry((body, class)).or_insert(self.thai.len());
+            self.index
+                .entry((body, class))
+                .or_default()
+                .push(self.thai.len());
             self.thai.push(parsed.th);
         }
         Ok(())
@@ -570,8 +638,8 @@ fn is_chapter_file(path: &Path) -> bool {
 
 /// The chapter files to load: only `<chapter>.jsonl` when a chapter is
 /// selected ([`PackError::MissingChapter`] when the pack has none), else
-/// every `*.jsonl` in the folder in sorted file-name order — the order
-/// "first in file order" means across files.
+/// every `*.jsonl` in the folder in sorted file-name order — the file
+/// order a key's line sequence ([`Self::lookup`]) runs in spans files.
 fn chapter_files(dir: &Path, chapter: Option<&str>) -> Result<Vec<PathBuf>, PackError> {
     if let Some(chapter) = chapter {
         let path = dir.join(format!("{chapter}.jsonl"));

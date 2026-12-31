@@ -428,8 +428,8 @@ mod translation_pack_tests {
     // ---- Load: lines, files, chapters ----
 
     #[test]
-    fn one_english_line_with_two_thai_answers_the_first_in_file_order() {
-        let root = Scratch::new("first-wins");
+    fn one_english_line_with_three_thai_answers_them_in_sequence_then_wraps() {
+        let root = Scratch::new("duplicate-sequence");
         let repeated = "No, \"intact\" is putting it mildly.";
         // The same English twice in one file, and once more in a later one.
         write_pack(
@@ -451,10 +451,142 @@ mod translation_pack_tests {
 
         let pack = TranslationPack::load(&root, &selection("game")).unwrap();
         assert_eq!(pack.len(), 4);
+        // a.jsonl sorts before b.jsonl, so file order is: ครั้งแรก,
+        // ครั้งที่สอง, จากไฟล์ b — one per hit, in order.
+        assert_eq!(pack.lookup(repeated), exact("ไม่สิ ครั้งแรก"));
+        assert_eq!(
+            pack.lookup(repeated),
+            exact("ไม่สิ ครั้งที่สอง"),
+            "the second hit takes the second line in file order"
+        );
+        assert_eq!(
+            pack.lookup(repeated),
+            exact("ไม่สิ จากไฟล์ b"),
+            "the third hit takes the line from the later file"
+        );
         assert_eq!(
             pack.lookup(repeated),
             exact("ไม่สิ ครั้งแรก"),
-            "the first line in file order answers (a.jsonl sorts before b.jsonl)"
+            "past the last line the sequence wraps to the first"
+        );
+    }
+
+    #[test]
+    fn an_unrelated_key_between_hits_does_not_disturb_a_sequence() {
+        let root = Scratch::new("unrelated-key");
+        let pack = pack_of(
+            &root,
+            "game",
+            &[("Hello.", "สวัสดี"), ("Yes.", "ใช่"), ("Hello.", "สวัสดีค่ะ")],
+        );
+
+        assert_eq!(pack.lookup("Hello."), exact("สวัสดี"));
+        assert_eq!(pack.lookup("Yes."), exact("ใช่"));
+        assert_eq!(
+            pack.lookup("Hello."),
+            exact("สวัสดีค่ะ"),
+            "the unrelated key's hit left the Hello. sequence alone"
+        );
+    }
+
+    #[test]
+    fn an_absent_key_answers_none_and_leaves_sequences_alone() {
+        let root = Scratch::new("absent-key");
+        let repeated = "No, \"intact\" is putting it mildly.";
+        let pack = pack_of(
+            &root,
+            "game",
+            &[(repeated, "ไม่สิ ครั้งแรก"), (repeated, "ไม่สิ ครั้งที่สอง")],
+        );
+
+        // The engine path is unchanged: a key the pack does not hold
+        // answers None, however often it is asked.
+        assert_eq!(pack.lookup("Never was written."), None);
+        assert_eq!(pack.lookup("Never was written."), None);
+        assert_eq!(
+            pack.lookup(repeated),
+            exact("ไม่สิ ครั้งแรก"),
+            "the misses did not consume any key's line"
+        );
+    }
+
+    #[test]
+    fn the_relaxed_tier_consumes_its_own_class_and_a_decline_consumes_nothing() {
+        // A relaxed hit walks the class's own sequence, the same one the
+        // exact tier reads: the bare name relaxes to the full-stop lines.
+        let root = Scratch::new("relaxed-sequence");
+        let pack = pack_of(
+            &root,
+            "game",
+            &[("Lilya.", "ลิลย่าหนึ่ง"), ("Lilya.", "ลิลย่าสอง")],
+        );
+        assert_eq!(pack.lookup("Lilya"), relaxed("ลิลย่าหนึ่ง"));
+        assert_eq!(
+            pack.lookup("Lilya"),
+            relaxed("ลิลย่าสอง"),
+            "the second relaxed hit takes the class's next line"
+        );
+        assert_eq!(
+            pack.lookup("Lilya."),
+            exact("ลิลย่าหนึ่ง"),
+            "the exact tier draws from the same sequence and wraps"
+        );
+
+        // A declined relaxation (the ambiguity bail-out: from an ellipsis
+        // the full-stop and bare lines tie at cost 2 and disagree) does
+        // not consume either class's line.
+        let root = Scratch::new("relaxed-decline");
+        let line = "She watched the sun go down";
+        let pack = pack_of(
+            &root,
+            "game",
+            &[
+                (&format!("{line}."), "จุดหนึ่ง"),
+                (&format!("{line}."), "จุดสอง"),
+                (line, "เปล่าหนึ่ง"),
+                (line, "เปล่าสอง"),
+            ],
+        );
+        let ellipsis = format!("{line}...");
+        assert_eq!(pack.lookup(&ellipsis), None);
+        assert_eq!(pack.lookup(&ellipsis), None, "the decline repeats");
+        assert_eq!(
+            pack.lookup("She watched the sun go down."),
+            exact("จุดหนึ่ง"),
+            "the declined lookups never consumed the full-stop sequence"
+        );
+        assert_eq!(pack.lookup("She watched the sun go down."), exact("จุดสอง"));
+        assert_eq!(
+            pack.lookup(line),
+            exact("เปล่าหนึ่ง"),
+            "nor the bare class's sequence"
+        );
+    }
+
+    #[test]
+    fn reloading_the_pack_resets_the_sequence() {
+        let root = Scratch::new("reload-resets");
+        let repeated = "No, \"intact\" is putting it mildly.";
+        write_pack(
+            &root,
+            "game",
+            &manifest("game"),
+            &[(
+                "ch-1.jsonl",
+                &chapter(&[(repeated, "ไม่สิ ครั้งแรก"), (repeated, "ไม่สิ ครั้งที่สอง")]),
+            )],
+        );
+
+        let pack = TranslationPack::load(&root, &selection("game")).unwrap();
+        assert_eq!(pack.lookup(repeated), exact("ไม่สิ ครั้งแรก"));
+        assert_eq!(pack.lookup(repeated), exact("ไม่สิ ครั้งที่สอง"));
+
+        // A fresh load — a loop start, a chapter change — starts over.
+        let pack = TranslationPack::load(&root, &selection("game")).unwrap();
+        assert_eq!(
+            pack.lookup(repeated),
+            exact("ไม่สิ ครั้งแรก"),
+            "the new pack knows no consumption position"
         );
     }
 
